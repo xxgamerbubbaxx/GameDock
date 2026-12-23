@@ -2,6 +2,10 @@
 
 GameDock shows these under Settings, and once after each update. Newest first.
 
+## 0.8.1
+- When a link on a mod site leads somewhere GameDock doesn't open, you can now open it in your own browser.
+- Switch the ad blocker on or off right on the site you're looking at.
+
 ## 0.8.0
 - Use GameDock on more than one PC: add a PC with a code, and your friends, favorites, theme and plugins are the same on both. No email or password.
 - Mods without a login: every game page now lists mods you can get without signing in anywhere, from the Steam Workshop, the official ModHub, Thunderstore, GameBanana and the makers' own GitHub pages.
