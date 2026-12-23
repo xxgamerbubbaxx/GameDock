@@ -26,7 +26,7 @@ No check catches everything. Only install mods you trust.
 
 ## Good to know
 
-- Steam and Xbox have been tested on a real PC. The other stores follow each store's own records but haven't been tested yet, so please report problems.
+- This is an early version. Finding Steam and Xbox games has been tested on a real PC. Starting games, installing mods into real games, and all the other stores need more testing, so please report problems.
 - GameDock never downloads mods itself. Clicking one opens its page in your browser.
 - When you open a game's page, its name may be sent to Nexus Mods to look for mods. Nothing else is shared.
 - Settings, backups and the list of installed mods are in `%LOCALAPPDATA%\GameDock`. Remove your mods before deleting that folder.
