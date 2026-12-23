@@ -7,6 +7,7 @@ mod installer;
 mod look;
 mod pictures;
 mod scanner;
+mod updater;
 
 use eframe::egui;
 use std::os::windows::fs::OpenOptionsExt;
@@ -18,7 +19,7 @@ fn main() {
     }
     // Two copies running at once would overwrite each other's record of installed mods.
     let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(data.join("running.lock"));
-    let Ok(_lock) = lock else {
+    let Ok(lock) = lock else {
         return complain("GameDock is already open.");
     };
     let (state, warning) = match core::State::load(&data) {
@@ -36,7 +37,7 @@ fn main() {
         centered: true,
         ..Default::default()
     };
-    let run = eframe::run_native("GameDock", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, data, state, warning)))));
+    let run = eframe::run_native("GameDock", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, data, state, warning, lock)))));
     if let Err(e) = run {
         complain(&format!("GameDock couldn't open its window. Updating your graphics driver may help.\n\n{e}"));
     }

@@ -6,6 +6,7 @@ use crate::installer::{self, Plan, Scan};
 use crate::look::{self, *};
 use crate::pictures::{Pictures, Source};
 use crate::scanner::{self, file_name};
+use crate::updater::{self, Update};
 use eframe::egui::{self, *};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -61,6 +62,7 @@ const REMEMBER: u64 = 15 * 60;
 enum Dialog {
     Install { game: String, plan: Arc<Plan> },
     Remove { id: String, name: String },
+    Update,
 }
 
 enum Msg {
@@ -69,6 +71,9 @@ enum Msg {
     PickedGame(Option<PathBuf>),
     PickedMod(String, Option<PathBuf>),
     Crashed,
+    /// `asked` is true when the person pressed the button, so they get an answer either way.
+    Checked { asked: bool, result: Result<Option<Update>, String> },
+    Updated(Result<PathBuf, String>),
     Planned(String, Result<Plan, String>),
     Finished(Result<String, String>),
 }
@@ -94,6 +99,9 @@ enum Act {
     Install(String, Arc<Plan>),
     Remove(String),
     Close,
+    CheckUpdate,
+    AskUpdate,
+    Update,
 }
 
 pub struct App {
@@ -125,10 +133,14 @@ pub struct App {
     inbox: Receiver<Msg>,
     #[cfg(feature = "shots")]
     shots: shots::Script,
+    update: Option<Update>,
+    checking: bool,
+    /// Held while open. Let go before starting the new version, which needs it.
+    lock: Option<std::fs::File>,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, data: PathBuf, state: State, warning: Option<String>) -> App {
+    pub fn new(cc: &eframe::CreationContext<'_>, data: PathBuf, state: State, warning: Option<String>, lock: std::fs::File) -> App {
         look::setup(&cc.egui_ctx);
         let (send, inbox) = channel();
         let mut app = App {
@@ -156,7 +168,14 @@ impl App {
             inbox,
             #[cfg(feature = "shots")]
             shots: shots::Script::from_env(),
+            update: None,
+            checking: false,
+            lock: Some(lock),
         };
+        if updater::just_updated() && app.toast.is_none() {
+            app.say(&cc.egui_ctx, format!("GameDock is now version {}.", updater::current()), GOOD);
+        }
+        app.check_update(&cc.egui_ctx, false);
         app.scan(&cc.egui_ctx);
         app
     }
@@ -178,6 +197,15 @@ impl App {
         self.scanning = true;
         let state = self.saved.clone();
         self.background(ctx, move || Msg::Scanned(scanner::scan(&state)));
+    }
+
+    fn check_update(&mut self, ctx: &Context, asked: bool) {
+        if self.checking {
+            return;
+        }
+        self.checking = true;
+        let net = self.net.clone();
+        self.background(ctx, move || Msg::Checked { asked, result: updater::check(&net) });
     }
 
     fn say(&mut self, ctx: &Context, text: impl Into<String>, color: Color32) {
@@ -266,8 +294,34 @@ impl App {
                         }
                     }
                 }
+                Msg::Checked { asked, result } => {
+                    self.checking = false;
+                    match result {
+                        Ok(Some(u)) => {
+                            self.update = Some(u);
+                            if asked && self.dialog.is_none() && self.busy.is_none() {
+                                self.dialog = Some(Dialog::Update);
+                            }
+                        }
+                        Ok(None) if asked => self.say(ctx, "You have the newest version.", GOOD),
+                        Err(e) if asked => self.say(ctx, e, BAD),
+                        _ => {}
+                    }
+                }
+                Msg::Updated(Ok(exe)) => {
+                    self.busy = None;
+                    self.lock = None;
+                    match open(&exe.display().to_string(), "", exe.parent()) {
+                        Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+                        Err(_) => self.say(ctx, "GameDock is updated. Close it and open it again to use the new version.", GOOD),
+                    }
+                }
+                Msg::Updated(Err(e)) => {
+                    self.busy = None;
+                    self.say(ctx, e, BAD);
+                }
                 Msg::Crashed => {
-                    (self.busy, self.scanning, self.picking) = (None, false, false);
+                    (self.busy, self.scanning, self.picking, self.checking) = (None, false, false, false);
                     self.saved = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if let Some(b) = &mut self.browser {
                         b.loading = false;
@@ -444,6 +498,14 @@ impl App {
                 });
             }
             Act::Close => self.dialog = None,
+            Act::CheckUpdate => self.check_update(ctx, true),
+            Act::AskUpdate => self.dialog = Some(Dialog::Update),
+            Act::Update => {
+                self.dialog = None;
+                let Some(update) = self.update.clone() else { return };
+                self.busy = Some(format!("Downloading GameDock {}", update.version));
+                self.background(ctx, move || Msg::Updated(updater::install(&update)));
+            }
         }
     }
 
@@ -497,6 +559,17 @@ impl App {
         if hidden > 0 || self.filter == Filter::Hidden {
             row(ui, icon::HIDE, "Hidden", Some(hidden), lib(Filter::Hidden), Act::Filter(Filter::Hidden));
         }
+        ui.add_space(16.0);
+        if let Some(u) = &self.update {
+            if button(ui, icon::DOWNLOAD, &format!("Update to {}", u.version), Kind::Primary).clicked() {
+                acts.push(Act::AskUpdate);
+            }
+        } else {
+            let label = if self.checking { "Checking for updates" } else { "Check for updates" };
+            row(ui, icon::REFRESH, label, None, false, Act::CheckUpdate);
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new(format!("Version {}", updater::current())).color(DIM).font(body(12.0)));
     }
 
     fn matches(&self, g: &Game, f: &Filter) -> bool {
@@ -988,6 +1061,28 @@ impl App {
         }
         let shown = match &self.dialog {
             None => return,
+            Some(Dialog::Update) => modal("update").show(ctx, |ui| {
+                let Some(u) = &self.update else { return };
+                ui.set_width(460.0);
+                ui.label(RichText::new(format!("Update GameDock to {}?", u.version)).font(title(21.0)));
+                ui.add(Label::new("GameDock downloads the new version, then closes and reopens by itself. Your games, mods and settings stay as they are.").wrap());
+                if !u.notes.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("What's new").font(bold(14.0)));
+                    ScrollArea::vertical().max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
+                        ui.add(Label::new(RichText::new(&u.notes).color(DIM)).wrap());
+                    });
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if button(ui, icon::DOWNLOAD, "Update now", Kind::Primary).clicked() {
+                        acts.push(Act::Update);
+                    }
+                    if button(ui, "", "Later", Kind::Plain).clicked() {
+                        acts.push(Act::Close);
+                    }
+                });
+            }),
             Some(Dialog::Remove { id, name }) => modal("remove").show(ctx, |ui| {
                 ui.set_width(420.0);
                 ui.label(RichText::new(format!("Remove {name}?")).font(title(21.0)));
@@ -1247,6 +1342,7 @@ mod shots {
                     "yes" => match self.dialog.take() {
                         Some(Dialog::Install { game, plan }) => self.act(ctx, Act::Install(game, plan)),
                         Some(Dialog::Remove { id, .. }) => self.act(ctx, Act::Remove(id)),
+                        Some(Dialog::Update) => self.act(ctx, Act::Update),
                         None => eprintln!("no dialog to accept"),
                     },
                     "remove" => {
@@ -1257,6 +1353,8 @@ mod shots {
                         let (w, h) = arg.split_once('x').unwrap();
                         ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(w.parse().unwrap(), h.parse().unwrap())));
                     }
+                    "update" => self.act(ctx, Act::AskUpdate),
+                    "check" => self.act(ctx, Act::CheckUpdate),
                     other => panic!("unknown step {other}"),
                 }
                 return;

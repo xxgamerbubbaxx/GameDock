@@ -237,10 +237,14 @@ pub struct Page {
 pub const PAGE: u64 = 24;
 
 pub fn agent() -> ureq::Agent {
+    agent_with(Duration::from_secs(45))
+}
+
+pub fn agent_with(limit: Duration) -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     ureq::Agent::config_builder()
         .https_only(true)
-        .timeout_global(Some(Duration::from_secs(45)))
+        .timeout_global(Some(limit))
         .user_agent(concat!("GameDock/", env!("CARGO_PKG_VERSION")))
         .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build())
         .build()
