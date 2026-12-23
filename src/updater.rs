@@ -108,7 +108,7 @@ fn newer(release: &Value, now: &str) -> Option<Update> {
 }
 
 /// "1.10.0" is newer than "1.9.0", so compare numbers and not text.
-fn numbers(version: &str) -> Option<[u64; 3]> {
+pub fn numbers(version: &str) -> Option<[u64; 3]> {
     let mut parts = version.split('.').map(|p| p.parse().ok());
     let all = [parts.next()??, parts.next()??, parts.next()??];
     parts.next().is_none().then_some(all)

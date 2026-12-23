@@ -326,7 +326,7 @@ pub fn search(net: &ureq::Agent, how: Search, game: &str, words: &str, sort: Sor
     }
 }
 
-fn graphql(net: &ureq::Agent, query: &str, variables: Value) -> Result<Value, String> {
+pub fn graphql(net: &ureq::Agent, query: &str, variables: Value) -> Result<Value, String> {
     let body = json!({ "query": query, "variables": variables }).to_string();
     let text = net
         .post("https://api.nexusmods.com/v2/graphql")
@@ -350,7 +350,7 @@ pub fn offline(site: &str, e: &ureq::Error) -> String {
     }
 }
 
-fn nexus_section(net: &ureq::Agent, game: &str) -> Result<Option<String>, String> {
+pub fn nexus_section(net: &ureq::Agent, game: &str) -> Result<Option<String>, String> {
     let data = graphql(
         net,
         "query($f:GamesSearchFilter){games(filter:$f,count:50){nodes{name domainName}}}",
@@ -529,7 +529,6 @@ pub fn modrinth_files(net: &ureq::Agent, slug: &str, loader: &Loader, have: &[St
         serde_json::from_str(&text).map_err(|_| "Modrinth sent an answer I couldn't read.".to_string())
     };
     let plain = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.!@$()`+,\"".contains(&b));
-    let loaders = if loader.name == "quilt" { "%22quilt%22,%22fabric%22".to_string() } else { format!("%22{}%22", loader.name) };
     let mut out: Vec<Download> = Vec::new();
     let mut todo = vec![(slug.to_string(), None::<String>)];
     while let Some((project, exact)) = todo.pop() {
@@ -541,14 +540,15 @@ pub fn modrinth_files(net: &ureq::Agent, slug: &str, loader: &Loader, have: &[St
         }
         let version = match exact.filter(|v| plain(v)) {
             Some(v) => get(format!("https://api.modrinth.com/v2/version/{v}"))?,
-            None => {
-                let game = loader.version.replace(' ', "%20");
-                let url = format!("https://api.modrinth.com/v2/project/{project}/version?loaders=%5B{loaders}%5D&game_versions=%5B%22{game}%22%5D&include_changelog=false");
-                best_version(&get(url)?).ok_or_else(|| match out.first() {
-                    None => format!("There's no version of this mod for Minecraft {} with {}.", loader.version, loader_label(loader.name)),
-                    Some(first) => format!("{} needs another mod that isn't out for Minecraft {} yet.", first.name, loader.version),
-                })?
-            }
+            None => match newest_for(net, &project, loader)? {
+                Value::Null => {
+                    return Err(match out.first() {
+                        None => format!("There's no version of this mod for Minecraft {} with {}.", loader.version, loader_label(loader.name)),
+                        Some(first) => format!("{} needs another mod that isn't out for Minecraft {} yet.", first.name, loader.version),
+                    });
+                }
+                v => v,
+            },
         };
         let file = main_file(&version).ok_or("Modrinth has no file GameDock can install for this mod.")?;
         // Modrinth's own number for the project. The link uses a readable name instead.
@@ -567,6 +567,16 @@ pub fn modrinth_files(net: &ureq::Agent, slug: &str, loader: &Loader, have: &[St
         }
     }
     Ok(out)
+}
+
+/// The best version of a Modrinth project for this setup. Null when there is none.
+pub fn newest_for(net: &ureq::Agent, project: &str, loader: &Loader) -> Result<Value, String> {
+    let loaders = if loader.name == "quilt" { "%22quilt%22,%22fabric%22".to_string() } else { format!("%22{}%22", loader.name) };
+    let game = loader.version.replace(' ', "%20");
+    let url = format!("https://api.modrinth.com/v2/project/{project}/version?loaders=%5B{loaders}%5D&game_versions=%5B%22{game}%22%5D&include_changelog=false");
+    let text = net.get(url).call().and_then(|mut r| r.body_mut().read_to_string()).map_err(|e| offline("Modrinth", &e))?;
+    let list: Value = serde_json::from_str(&text).map_err(|_| "Modrinth sent an answer I couldn't read.".to_string())?;
+    Ok(best_version(&list).unwrap_or(Value::Null))
 }
 
 pub fn loader_label(name: &str) -> &'static str {

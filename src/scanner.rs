@@ -67,13 +67,14 @@ fn dir_key(p: &Path) -> String {
 
 // ---------------------------------------------------------------- Steam
 
-fn steam() -> Vec<Game> {
-    let Some(root) = reg_text(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath")
+pub fn steam_root() -> Option<PathBuf> {
+    reg_text(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath")
         .or_else(|| reg_text(HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"))
         .map(|s| PathBuf::from(s.replace('/', "\\")))
-    else {
-        return vec![];
-    };
+}
+
+fn steam() -> Vec<Game> {
+    let Some(root) = steam_root() else { return vec![] };
     let minutes = steam_playtime(&root);
 
     let mut libraries = vec![root.clone()];

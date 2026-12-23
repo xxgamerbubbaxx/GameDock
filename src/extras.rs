@@ -1,0 +1,625 @@
+//! Screens and actions around the library: save backups, year in review, controllers, signing in
+//! with Discord and the startup animation.
+
+use super::*;
+use crate::pad::Press;
+use crate::saves::{self, Backup, Kind as Copy_, Place};
+use crate::{discord, switches};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The Saves tab of the open game.
+pub struct Shelf {
+    pub game: String,
+    places: Vec<Place>,
+    copies: Vec<Backup>,
+}
+
+impl App {
+    // ------------------------------------------------------------ features that are switched off
+
+    /// Why a feature is off right now. GameDock Dev keeps everything on, so a fix can be tried out.
+    pub(super) fn off(&self, id: &str) -> Option<String> {
+        if cfg!(feature = "dev") { None } else { self.switches.off(id, &updater::current()) }
+    }
+
+    /// The feature an action belongs to. Undoing things never belongs to one.
+    pub(super) fn feature_of(act: &Act) -> Option<&'static str> {
+        Some(match act {
+            Act::Quick(..) | Act::PickMod(_) | Act::Install(..) | Act::GetNewer(_) => "mods",
+            Act::Link(url) if catalog::site_for(url).is_some_and(|s| s.name != "Steam Workshop") => "sites",
+            Act::Friends(ask) if !matches!(ask, Ask::Leave | Ask::Forget) => "friends",
+            Act::LoadFree | Act::GetFree(_) => "free",
+            Act::LoadNews(_) => "news",
+            Act::Preset(_, Some(_)) => "presets",
+            Act::BackUp(_) | Act::Restore(..) => "saves",
+            Act::AddPlugin(_) | Act::PluginClick(..) => "plugins",
+            Act::Discord => "discord",
+            _ => return None,
+        })
+    }
+
+    pub(super) fn off_note(&self, ui: &mut Ui, id: &str) -> bool {
+        let why = self.off(id);
+        if let Some(text) = &why {
+            note(ui, icon::BLOCK, accent_color(), text);
+        }
+        why.is_some()
+    }
+
+    /// Things GameDock does by itself every so often.
+    pub(super) fn chores(&mut self, ctx: &Context) {
+        let time = ctx.input(|i| i.time);
+        if time >= self.switches_at {
+            self.switches_at = time + 30.0 * 60.0;
+            let (net, data) = (self.net.clone(), self.data.clone());
+            self.background(ctx, move || Msg::Switches(switches::fetch(&net, &data)));
+        }
+        if time >= self.newer_at && !self.scanning && self.busy.is_none() && self.off("alerts").is_none() {
+            self.newer_at = time + 6.0 * 3600.0;
+            let mods = |g: &Game| -> Vec<InstalledMod> { self.saved.mods.iter().filter(|m| m.game_id == g.id).cloned().collect() };
+            let games: Vec<(Game, Vec<InstalledMod>)> = self.games.iter().map(|g| (g.clone(), mods(g))).filter(|g| !g.1.is_empty()).collect();
+            if !games.is_empty() {
+                let net = self.net.clone();
+                self.background(ctx, move || Msg::Newer(crate::updates::check(&net, &games)));
+            }
+        }
+    }
+
+    pub(super) fn mod_folder(&self, game: &str) -> Option<PathBuf> {
+        self.game(game).and_then(|g| catalog::profile(g).target).map(|t| match t {
+            catalog::Target::GameFolder { dir, .. } | catalog::Target::DropIn { dir, .. } => dir,
+        })
+    }
+
+    // ------------------------------------------------------------ saves
+
+    fn save_places(&self, g: &Game) -> Vec<Place> {
+        saves::places(g, self.saved.save_dirs.get(&g.id).map(|p| p.as_path()), scanner::steam_root().as_deref())
+    }
+
+    /// Copies the saves before a mod goes in. Without a copy the mod doesn't go in either.
+    pub(super) fn keep_saves(&self, game: &str) -> Box<dyn FnOnce() -> Result<(), String> + Send> {
+        let Some(g) = self.game(game).filter(|_| !self.saved.no_save_backup && self.off("saves").is_none()) else { return Box::new(|| Ok(())) };
+        let (places, data, id) = (self.save_places(g), self.data.clone(), g.id.clone());
+        Box::new(move || {
+            let done = saves::back_up(&data, &id, &places, Copy_::Mod).map(|_| ());
+            done.map_err(|e| format!("{e} The mod wasn't installed. You can switch off save backups in Settings."))
+        })
+    }
+
+    pub(super) fn open_shelf(&mut self, id: &str) {
+        let Some(g) = self.game(id).cloned() else { return };
+        self.shelf = Some(Shelf { game: g.id.clone(), places: self.save_places(&g), copies: saves::list(&self.data, &g.id) });
+    }
+
+    pub(super) fn saves_act(&mut self, ctx: &Context, act: Act) {
+        match act {
+            Act::BackUp(id) => {
+                let Some(g) = self.game(&id).cloned() else { return };
+                self.busy = Some("Backing up your saves".into());
+                let (places, data) = (self.save_places(&g), self.data.clone());
+                self.background(ctx, move || {
+                    Msg::Saves(saves::back_up(&data, &g.id, &places, Copy_::Mine).map(|b| match b {
+                        Some(b) => format!("Your {} saves are backed up ({}).", g.name, small_size(b.size)),
+                        None => "Nothing changed since your last backup.".into(),
+                    }))
+                });
+            }
+            Act::Restore(id, file) => {
+                self.dialog = None;
+                let Some(g) = self.game(&id).cloned() else { return };
+                self.busy = Some("Putting your saves back".into());
+                let data = self.data.clone();
+                self.background(ctx, move || {
+                    Msg::Saves(if friends::is_running(&g) {
+                        Err(format!("Close {} first, then restore.", g.name))
+                    } else {
+                        saves::restore(&data, &g.id, &file).map(|_| format!("Your {} saves are back. What you had before is in the list too.", g.name))
+                    })
+                });
+            }
+            Act::PickSaves(id) if !self.picking => {
+                self.picking = true;
+                self.background(ctx, move || {
+                    let ask = rfd::FileDialog::new().set_title("Choose the folder with this game's saves");
+                    Msg::PickedSaves(id, ask.set_directory(documents()).pick_folder())
+                });
+            }
+            Act::OwnSaves(id) => {
+                self.change(ctx, |s| drop(s.save_dirs.remove(&id)));
+                self.open_shelf(&id);
+            }
+            Act::DropSave(id, file) => {
+                self.dialog = None;
+                // Only ever one of GameDock's own copies.
+                if saves::list(&self.data, &id).iter().any(|b| b.file == file) {
+                    match std::fs::remove_file(&file) {
+                        Ok(()) => self.say(ctx, "The backup is deleted.", GOOD),
+                        Err(e) => self.say(ctx, format!("Couldn't delete that backup: {e}"), BAD),
+                    }
+                }
+                self.open_shelf(&id);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn picked_saves(&mut self, ctx: &Context, id: String, dir: Option<PathBuf>) {
+        self.picking = false;
+        let Some(dir) = dir else { return };
+        let game = self.game(&id).and_then(|g| g.dir.clone());
+        // Restoring swaps everything in the folder, so it must hold saves and nothing else.
+        if identify::is_shared(&dir) || game.is_some_and(|g| g.starts_with(&dir)) {
+            return self.say(ctx, "That folder holds other things too. Pick the folder that only has this game's saves.", BAD);
+        }
+        self.change(ctx, |s| drop(s.save_dirs.insert(id.clone(), dir)));
+        self.open_shelf(&id);
+    }
+
+    pub(super) fn saves_tab(&self, ui: &mut Ui, g: &Game, acts: &mut Vec<Act>) {
+        self.off_note(ui, "saves");
+        let Some(shelf) = self.shelf.as_ref().filter(|s| s.game == g.id) else { return };
+        let chosen = self.saved.save_dirs.contains_key(&g.id);
+        let card = || Frame::new().fill(card_color()).corner_radius(8.0).inner_margin(Margin::symmetric(16, 12));
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if shelf.places.is_empty() {
+                ui.label(RichText::new("GameDock doesn't know where this game saves").font(bold(15.0)));
+                ui.add(Label::new(RichText::new("Play it once and come back, or pick the folder with its saves yourself. Some games only save online.").color(dim_color())).wrap());
+            } else {
+                ui.label(RichText::new("Your saves").font(bold(15.0)));
+                for p in &shelf.places {
+                    ui.add(Label::new(RichText::new(p.dir.display().to_string()).color(dim_color()).font(body(12.5))).truncate());
+                }
+                if !self.saved.no_save_backup {
+                    ui.add(Label::new(RichText::new("GameDock also copies them before it installs a mod.").color(dim_color())).wrap());
+                }
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if !shelf.places.is_empty() && button(ui, icon::SAVE, "Back up now", Kind::Primary).clicked() {
+                    acts.push(Act::BackUp(g.id.clone()));
+                }
+                if button(ui, icon::FOLDER, if shelf.places.is_empty() { "Pick the folder" } else { "Use another folder" }, Kind::Plain).clicked() {
+                    acts.push(Act::PickSaves(g.id.clone()));
+                }
+                if chosen && button(ui, icon::REFRESH, "Find it for me", Kind::Plain).on_hover_text("Forget the folder you picked").clicked() {
+                    acts.push(Act::OwnSaves(g.id.clone()));
+                }
+            });
+        });
+        if shelf.copies.is_empty() {
+            ui.add_space(10.0);
+            ui.label(RichText::new("No backups yet.").color(dim_color()));
+            return;
+        }
+        ui.add_space(8.0);
+        ui.label(RichText::new(format!("Backups ({})", shelf.copies.len())).font(title(19.0)));
+        for b in &shelf.copies {
+            card().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, icon::DELETE, "", Kind::Danger).on_hover_text("Delete this backup").clicked() {
+                            acts.push(Act::Ask(Dialog::DropSave { game: g.id.clone(), file: b.file.clone(), text: format!("The backup from {} is deleted for good. Your saves in the game stay as they are.", ago(b.at)) }));
+                        }
+                        if button(ui, icon::UNDO, "Restore", Kind::Plain).clicked() {
+                            acts.push(Act::Ask(Dialog::Restore { game: g.id.clone(), file: b.file.clone(), text: format!("Your {} saves go back to how they were {}. What you have now is backed up first, so you can change your mind.", g.name, ago(b.at)) }));
+                        }
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(RichText::new(capital(&ago(b.at))).font(bold(15.0)));
+                            ui.label(RichText::new(format!("{}  ·  {}", b.kind.text(), small_size(b.size))).color(dim_color()).font(body(13.0)));
+                        });
+                    });
+                });
+            });
+        }
+    }
+
+    // ------------------------------------------------------------ year in review
+
+    pub(super) fn review_page(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
+        let (year, _, _) = today();
+        let shown: Vec<Game> = self.games.iter().filter(|g| self.matches(g, &Filter::All) && normalize(&g.name) != "wallpaperengine").cloned().collect();
+        let r = Review::of(&shown, &self.saved, year);
+        ScrollArea::vertical().id_salt("review").auto_shrink(false).show(ui, |ui| {
+            ui.set_max_width((ui.available_width() - 4.0).min(900.0));
+            let top = ui.cursor().min;
+            Frame::new().fill(side_color()).stroke(Stroke::new(1.0, line_color())).corner_radius(12.0).inner_margin(22.0).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(format!("Your {year} in games")).font(title(30.0)));
+                ui.add_space(8.0);
+                if let Some(g) = r.top.first().and_then(|t| shown.iter().find(|g| g.id == t.0)) {
+                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 190.0), Sense::hover());
+                    let hero = self.pictures.get(&format!("hero:{}", g.id), 1920, || {
+                        let steam = || g.steam_id.clone().map(|id| Source::Steam { id, file: "library_hero.jpg" });
+                        g.hero.clone().map(Source::File).or_else(steam)
+                    });
+                    match hero {
+                        Some(t) => picture(ui, &t, rect, 8, 0.3),
+                        None => self.paint_wide(ui, g, rect),
+                    }
+                    let none = Color32::TRANSPARENT;
+                    fade(ui.painter(), Rect::from_min_max(pos2(rect.left(), rect.top() + 70.0), rect.max), [none, none, Color32::from_black_alpha(230), Color32::from_black_alpha(230)]);
+                    ui.painter().text(rect.left_bottom() + vec2(18.0, -46.0), Align2::LEFT_CENTER, "MOST PLAYED", bold(12.0), Color32::from_white_alpha(200));
+                    let name = clipped(ui.painter(), &g.name, title(24.0), Color32::WHITE, rect.width() - 220.0, 1);
+                    ui.painter().galley(pos2(rect.left() + 18.0, rect.bottom() - 36.0), name, Color32::WHITE);
+                    ui.painter().text(rect.right_bottom() + vec2(-18.0, -24.0), Align2::RIGHT_CENTER, hours(r.top[0].2), title(24.0), Color32::WHITE);
+                    ui.add_space(12.0);
+                }
+                let tiles = [
+                    (r.played.to_string(), format!("games played in {year}")), (hours(r.minutes), if r.whole { format!("played in {year}") } else { "played, all time".into() }),
+                    (r.mods.to_string(), format!("mods installed in {year}")), (shown.len().to_string(), "games in your library".into()),
+                ];
+                let (gap, width) = (12.0, (ui.available_width() - 36.0) / 4.0);
+                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 84.0), Sense::hover());
+                for (i, (big, small)) in tiles.iter().enumerate() {
+                    let rect = Rect::from_min_size(row.min + vec2(i as f32 * (width + gap), 0.0), vec2(width, 84.0));
+                    ui.painter().rect_filled(rect, 8.0, card_color());
+                    ui.painter().text(rect.left_top() + vec2(14.0, 30.0), Align2::LEFT_CENTER, big, title(26.0), accent_color());
+                    let small = clipped(ui.painter(), small, body(12.5), dim_color(), width - 24.0, 1);
+                    ui.painter().galley(rect.left_top() + vec2(14.0, 54.0), small, dim_color());
+                }
+                ui.add_space(14.0);
+                let most = r.top.first().map_or(1, |t| t.2.max(1));
+                for (_, name, minutes) in &r.top {
+                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+                    let label = clipped(ui.painter(), name, bold(13.5), ink_color(), 230.0, 1);
+                    ui.painter().galley(pos2(rect.left(), rect.center().y - label.size().y / 2.0), label, ink_color());
+                    let room = Rect::from_min_max(pos2(rect.left() + 244.0, rect.center().y - 6.0), pos2(rect.right() - 90.0, rect.center().y + 6.0));
+                    ui.painter().rect_filled(room, 6.0, raised_color());
+                    let full = Rect::from_min_size(room.min, vec2((room.width() * *minutes as f32 / most as f32).max(12.0), 12.0));
+                    ui.painter().rect_filled(full, 6.0, fire_color());
+                    ui.painter().text(rect.right_center(), Align2::RIGHT_CENTER, hours(*minutes), bold(13.5), dim_color());
+                }
+            });
+            let area = Rect::from_min_max(top, pos2(ui.min_rect().right(), ui.cursor().min.y));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if button(ui, icon::COPY, "Copy as a picture", Kind::Primary).on_hover_text("Paste it in a chat").clicked() {
+                    ui.scroll_to_rect(area, Some(Align::Min));
+                    self.snap = Some((0, vec2(area.width(), area.height())));
+                }
+                if let Some((id, name, when)) = &r.waiting {
+                    if button(ui, icon::PLAY, &format!("Play {} again", clip_text(name, 26)), Kind::Plain).on_hover_text(format!("You last played it {}", ago(*when))).clicked() {
+                        acts.push(Act::Show(View::Game(id.clone())));
+                    }
+                }
+            });
+            // The card's top as drawn this frame, for cutting the picture out.
+            self.snap_from = area.min;
+            ui.add_space(4.0);
+            let counted = if r.counted > 0 { format!(" So far that's {}.", hours(r.counted)) } else { String::new() };
+            if !r.whole {
+                note(ui, icon::CLOCK, dim_color(), &format!("Stores only tell GameDock your all-time hours, so the hours above aren't just from {year}. GameDock now counts each year by itself.{counted}"));
+            }
+            note(ui, icon::SHIELD, GOOD, "This stays on your PC unless you share it.");
+            ui.add_space(20.0);
+        });
+    }
+
+    /// Copies the review once the window has been drawn without the button being pressed.
+    pub(super) fn take_picture(&mut self, ctx: &Context) {
+        let Some((frames, size)) = &mut self.snap else { return };
+        *frames += 1;
+        if *frames == 4 {
+            let rect = Rect::from_min_size(self.snap_from, *size).intersect(ctx.content_rect());
+            let (send, wake, scale) = (self.send.clone(), ctx.clone(), ctx.pixels_per_point());
+            self.snap = None;
+            ctx.send_viewport_cmd(ViewportCommand::Screenshot(ScreenshotCallback::new(move |image: Arc<ColorImage>| {
+                let _ = send.send(Msg::Shot(image.region(&rect, Some(scale))));
+                wake.request_repaint();
+            })));
+        }
+        ctx.request_repaint();
+    }
+
+    // ------------------------------------------------------------ Discord
+
+    pub(super) fn discord_act(&mut self, ctx: &Context, act: Act) {
+        match act {
+            Act::Discord if !discord::ready() => self.say(ctx, "GameDock has to be registered with Discord first. Claude has the steps.", BAD),
+            Act::Discord if self.discord_stop.is_none() => {
+                let stop = Arc::new(AtomicBool::new(false));
+                self.discord_stop = Some(stop.clone());
+                let data = self.data.clone();
+                self.background(ctx, move || Msg::Discord(discord::sign_in(&data, &stop, |url| open(url, "", None))));
+            }
+            Act::DiscordStop => {
+                if let Some(s) = &self.discord_stop {
+                    s.store(true, Ordering::Relaxed);
+                }
+            }
+            Act::DiscordOut => {
+                self.change(ctx, |s| s.discord = None);
+                let _ = std::fs::remove_file(discord::picture_file(&self.data));
+                self.pictures.forget("discord");
+                self.say(ctx, "Signed out of Discord.", GOOD);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn discord_news(&mut self, ctx: &Context, result: Result<Discord, String>) {
+        self.discord_stop = None;
+        // The browser is in front now.
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        match result {
+            Ok(me) => {
+                self.pictures.forget("discord");
+                if self.my_name.trim().is_empty() {
+                    self.my_name = me.name.chars().take(24).collect();
+                }
+                self.say(ctx, format!("Hi {}! You're signed in with Discord.", me.name), GOOD);
+                self.change(ctx, |s| s.discord = Some(me));
+            }
+            Err(e) => self.say(ctx, e, BAD),
+        }
+    }
+
+    pub(super) fn my_picture(&mut self) -> Option<TextureHandle> {
+        self.saved.discord.as_ref().filter(|d| d.picture)?;
+        let file = discord::picture_file(&self.data);
+        self.pictures.get("discord", 128, || Some(Source::File(file)))
+    }
+
+    // ------------------------------------------------------------ controllers
+
+    /// Directions become keys, so focus moves the same way for everyone. The rest waits for `pad_moves`.
+    pub(super) fn feed_pad(&mut self, ctx: &Context, input: &mut RawInput) {
+        #[cfg(feature = "shots")]
+        if self.pad_used {
+            input.focused = true; // test windows open behind others
+        }
+        self.pad.awake.store(input.focused && self.busy.is_none(), Ordering::Relaxed);
+        let mut press = |key: Key, shift: bool| {
+            let modifiers = if shift { Modifiers::SHIFT } else { Modifiers::NONE };
+            for pressed in [true, false] {
+                input.events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+            }
+        };
+        let (focused, typing) = (ctx.memory(|m| m.focused()).is_some(), ctx.text_edit_focused());
+        // One at a time, because each move starts from where the last one ended.
+        if let Ok(p) = self.pad.presses.try_recv() {
+            ctx.request_repaint();
+            self.pad_used = true;
+            match p {
+                Press::Select => press(Key::Enter, false),
+                Press::Up | Press::Down | Press::Left | Press::Right if !focused && self.dialog.is_none() && self.pad_home.is_some() => {
+                    ctx.memory_mut(|m| m.request_focus(self.pad_home.unwrap()));
+                }
+                // Nothing to move from yet, or stuck in a text box that wants the arrows itself.
+                Press::Up | Press::Left if typing => press(Key::Tab, true),
+                Press::Down | Press::Right if typing || !focused => press(Key::Tab, false),
+                Press::Up | Press::Left if !focused => press(Key::Tab, false),
+                Press::Up => press(Key::ArrowUp, false),
+                Press::Down => press(Key::ArrowDown, false),
+                Press::Left => press(Key::ArrowLeft, false),
+                Press::Right => press(Key::ArrowRight, false),
+                other => self.pad_moves.push(other),
+            }
+        }
+        let push = self.pad.scroll.load(Ordering::Relaxed);
+        if push != 0 && self.web_room.is_none() {
+            // Scrolling needs to know where; the middle of the page is always right.
+            let middle = ctx.content_rect().center() + vec2(115.0, 30.0);
+            input.events.push(Event::PointerMoved(middle));
+            input.events.push(Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, push as f32 * 0.22), phase: TouchPhase::Move, source: MouseWheelSource::Unknown, modifiers: Modifiers::NONE });
+        }
+    }
+
+    pub(super) fn pad_acts(&mut self, acts: &mut Vec<Act>) {
+        for p in std::mem::take(&mut self.pad_moves) {
+            let step = if p == Press::Previous { -1 } else { 1 };
+            let turn = |at: usize, len: usize| (at as i32 + step).rem_euclid(len as i32) as usize;
+            match (p, &self.view) {
+                (Press::Back, _) if self.dialog.is_some() => acts.push(Act::Close),
+                (Press::Back, View::Web(Some(id))) => acts.push(Act::Show(View::Game(id.clone()))),
+                (Press::Back, View::Library) => {}
+                (Press::Back, _) => acts.push(Act::Show(View::Library)),
+                _ if self.dialog.is_some() => {}
+                (Press::Play, View::Game(id)) => acts.push(Act::Play(id.clone())),
+                (Press::Previous | Press::Next, View::Game(_)) => {
+                    let tabs = [Tab::Browse, Tab::Installed, Tab::News, Tab::Graphics, Tab::Saves];
+                    let at = tabs.iter().position(|t| *t == self.tab).unwrap_or(0);
+                    acts.push(Act::Tab(tabs[turn(at, tabs.len())]));
+                }
+                (Press::Previous | Press::Next, view) => {
+                    let pages = [View::Library, View::Mods, View::Friends, View::System, View::Plugins, View::Settings];
+                    let at = pages.iter().position(|v| v == view).unwrap_or(0);
+                    acts.push(Act::Show(pages[turn(at, pages.len())].clone()));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// What the buttons do, once a controller has been used.
+    pub(super) fn pad_help(&self) -> Option<&'static str> {
+        let on = self.pad_used && self.pad.connected.load(Ordering::Relaxed);
+        on.then_some(if matches!(self.view, View::Game(_)) { "A select  ·  B back  ·  LB RB tabs  ·  Start play" } else { "A select  ·  B back  ·  LB RB pages  ·  Right stick scroll" })
+    }
+
+    // ------------------------------------------------------------ startup animation
+
+    pub(super) fn intro(&mut self, ctx: &Context) {
+        const LENGTH: f64 = 1.7;
+        let Some(start) = &mut self.intro else { return };
+        let time = ctx.input(|i| i.time);
+        // The first frames are slow while everything loads. Count from when it is smooth.
+        if start.1 < 3 {
+            *start = (time, start.1 + 1);
+        }
+        let t = time - start.0;
+        let skip = t > 0.15 && (ctx.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, Event::Key { pressed: true, .. }))));
+        if t >= LENGTH || skip {
+            self.intro = None;
+            return;
+        }
+        let part = |from: f64, to: f64| ((t - from) / (to - from)).clamp(0.0, 1.0) as f32;
+        let ease = |x: f32| 1.0 - (1.0 - x).powi(3);
+        let screen = ctx.content_rect();
+        // An area of its own, so a click that skips the animation doesn't also press something below.
+        Area::new(Id::unique("intro")).order(Order2::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            let out = 1.0 - ease(part(LENGTH - 0.35, LENGTH));
+            let p = ui.painter();
+            p.rect_filled(rect, 0.0, bg_color().gamma_multiply(out));
+            let grow = ease(part(0.0, 0.45));
+            // A little too big and back again.
+            let bounce = 1.0 + 0.16 * (part(0.25, 0.75) * std::f32::consts::PI).sin();
+            let slide = ease(part(0.55, 1.0));
+            let word = p.layout_no_wrap(APP.to_uppercase(), title(46.0), ink_color());
+            let (size, gap) = (84.0 * grow * bounce + (1.0 - out) * 26.0, 24.0);
+            let shift = (word.size().x + gap) / 2.0 * slide;
+            let middle = rect.center() - vec2(shift, 0.0);
+            for wait in [0.3, 0.45] {
+                let ring = part(wait, wait + 0.7);
+                if ring > 0.0 && ring < 1.0 {
+                    p.circle_stroke(middle, 50.0 + 150.0 * ease(ring), Stroke::new(3.0 * (1.0 - ring), fire_color().gamma_multiply((1.0 - ring) * 0.7)));
+                }
+            }
+            let tile = Rect::from_center_size(middle, Vec2::splat(size));
+            p.rect_filled(tile, size * 0.2, fire_color().gamma_multiply(out));
+            let r = size * 0.24;
+            let tip = [vec2(r * 1.05, 0.0), vec2(-r * 0.75, r), vec2(-r * 0.75, -r)].map(|v| middle + v);
+            p.add(Shape::convex_polygon(tip.to_vec(), Color32::WHITE.gamma_multiply(out * grow), Stroke::NONE));
+            if slide > 0.0 {
+                let left = middle.x + 42.0 + gap;
+                let clip = Rect::from_min_max(pos2(left, rect.top()), pos2(left + word.size().x * slide + 2.0, rect.bottom()));
+                let spot = pos2(left - (1.0 - slide) * 30.0, middle.y - word.size().y / 2.0);
+                p.with_clip_rect(clip).galley_with_override_text_color(spot, word, ink_color().gamma_multiply(out * slide));
+            }
+        });
+        ctx.request_repaint();
+    }
+}
+
+/// Windows has a switch for people who don't want things moving on their screen.
+pub fn animations_wanted() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
+    let mut on: i32 = 1;
+    // SAFETY: Windows writes one BOOL, which is what `on` is.
+    unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0) };
+    on != 0
+}
+
+fn hours(minutes: u64) -> String {
+    match minutes {
+        0..60 => format!("{minutes} min"),
+        60..600 => format!("{:.1} h", minutes as f64 / 60.0),
+        _ => format!("{} h", minutes / 60),
+    }
+}
+
+fn small_size(bytes: u64) -> String {
+    if bytes < 1_048_576 { format!("{} KB", bytes.div_ceil(1024).max(1)) } else { size_text(bytes) }
+}
+
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+}
+
+// ---------------------------------------------------------------- counting the year
+
+/// Adds what was played since last time to this year's page of the diary. True if anything changed.
+pub fn count_minutes(s: &mut State, games: &[Game], year: u16, now: u64) -> bool {
+    let mut changed = false;
+    if s.counting_since == 0 {
+        s.counting_since = now;
+        changed = true;
+    }
+    for g in games.iter().filter(|g| g.minutes > 0) {
+        let before = s.totals.insert(g.id.clone(), g.minutes);
+        changed |= before != Some(g.minutes);
+        // A game seen for the first time brings its whole past with it, which isn't from this year.
+        if let Some(more) = before.and_then(|b| g.minutes.checked_sub(b)).filter(|m| *m > 0) {
+            *s.diary.entry(year).or_default().entry(g.id.clone()).or_default() += more;
+        }
+    }
+    changed
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Review {
+    /// Id, name and minutes of the five most played.
+    top: Vec<(String, String, u64)>,
+    minutes: u64,
+    /// The minutes are really from this year, because GameDock counted all of it.
+    whole: bool,
+    counted: u64,
+    played: usize,
+    mods: usize,
+    /// The game that was left alone the longest: id, name, last played.
+    waiting: Option<(String, String, u64)>,
+}
+
+impl Review {
+    fn of(games: &[Game], s: &State, year: u16) -> Review {
+        let start = free::iso(&format!("{year}-01-01T00:00:00")).unwrap_or(0);
+        let whole = s.counting_since > 0 && s.counting_since <= start;
+        let empty = HashMap::new();
+        let page = s.diary.get(&year).unwrap_or(&empty);
+        let minutes = |g: &Game| if whole { page.get(&g.id).copied().unwrap_or(0) } else { g.minutes };
+        let mut top: Vec<(String, String, u64)> = games.iter().map(|g| (g.id.clone(), g.name.clone(), minutes(g))).filter(|g| g.2 > 0).collect();
+        top.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.cmp(&b.1)));
+        let waiting = games.iter().filter(|g| g.last_played > 0 && g.minutes >= 30).min_by_key(|g| g.last_played);
+        Review {
+            minutes: top.iter().map(|t| t.2).sum(),
+            whole,
+            counted: games.iter().filter_map(|g| page.get(&g.id)).sum(),
+            played: games.iter().filter(|g| g.last_played >= start).count(),
+            mods: s.mods.iter().filter(|m| m.installed_at >= start).count(),
+            waiting: waiting.filter(|_| games.len() > 1).map(|g| (g.id.clone(), g.name.clone(), g.last_played)),
+            top: top.into_iter().take(5).collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn game(id: &str, minutes: u64, last_played: u64) -> Game {
+        Game { id: id.into(), name: id.to_uppercase(), minutes, last_played, ..Default::default() }
+    }
+
+    #[test]
+    fn only_new_minutes_count_for_the_year() {
+        let mut s = State::default();
+        assert!(count_minutes(&mut s, &[game("a", 6000, 0)], 2026, 50));
+        assert!(s.diary.is_empty(), "hours from before GameDock aren't this year's");
+        assert!(!count_minutes(&mut s, &[game("a", 6000, 0)], 2026, 60));
+        count_minutes(&mut s, &[game("a", 6030, 0), game("b", 100, 0)], 2026, 70);
+        count_minutes(&mut s, &[game("a", 10, 0)], 2026, 80); // another Steam account
+        count_minutes(&mut s, &[game("a", 15, 0), game("b", 101, 0)], 2027, 90);
+        assert_eq!((s.diary[&2026]["a"], s.diary[&2027]["a"], s.diary[&2027]["b"], s.counting_since), (30, 5, 1, 50));
+        assert!(!s.diary[&2026].contains_key("b"));
+    }
+
+    #[test]
+    fn the_review_says_what_it_knows() {
+        let start = free::iso("2026-01-01T00:00:00").unwrap();
+        let games = [game("a", 6000, start + 9), game("b", 60, start - 9), game("c", 0, 0)];
+        let mut s = State { counting_since: start + 100, ..Default::default() };
+        s.diary.entry(2026).or_default().insert("b".into(), 20);
+        let r = Review::of(&games, &s, 2026);
+        assert_eq!((r.whole, r.minutes, r.counted, r.played, r.top.len()), (false, 6060, 20, 1, 2));
+        assert_eq!(r.waiting.unwrap().0, "b");
+        s.counting_since = start - 5;
+        let r = Review::of(&games, &s, 2026);
+        assert_eq!((r.whole, r.minutes, r.top[0].0.as_str()), (true, 20, "b"));
+        assert_eq!(Review::of(&[], &State::default(), 2026).top, []);
+        assert_eq!((hours(59), hours(90), hours(471_840)), ("59 min".into(), "1.5 h".into(), "7864 h".into()));
+    }
+
+    #[test]
+    fn a_broken_feature_can_never_trap_anyone() {
+        for act in [Act::Remove("x".into()), Act::ModOn("x".into(), false), Act::Update, Act::CheckUpdate, Act::Preset("x".into(), None), Act::Friends(Ask::Leave), Act::DiscordOut, Act::ForgetSites, Act::DropPlugin("x".into())] {
+            assert_eq!(App::feature_of(&act), None);
+        }
+        assert_eq!(App::feature_of(&Act::Quick("g".into(), "m".into())), Some("mods"));
+        assert_eq!(App::feature_of(&Act::Link("https://www.nexusmods.com/".into())), Some("sites"));
+    }
+}

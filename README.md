@@ -22,6 +22,10 @@ After that, GameDock updates itself. When a new version is out, an **Update** bu
 - **Sets graphics for best FPS or best looks** in Cyberpunk 2077, Farming Simulator, the Truck Simulator games and many Unreal Engine games, and puts your own settings back when you want.
 - **Tells you the best settings for your PC.** Pick a resolution and quality, and it estimates your FPS from published tests, for Cyberpunk 2077, Farming Simulator 25, GTA V Enhanced, Call of Duty and The Crew Motorfest. Other games get tips without a number.
 - **Has plugins and themes.** Switch on play time stats, a weekly goal, a break reminder and more, or [make your own](plugins/README.md).
+- **Backs up your saves** before it installs a mod, and puts them back with one click.
+- **Switches mods off and on**, and tells you when one from Modrinth, Nexus Mods or Thunderstore has a newer version.
+- **Works with an Xbox controller.**
+- **Shows your year in games**, counted on your own PC.
 - **Lists free games** that Epic and Steam are giving away, and popular free-to-play games.
 - **Blocks most ads** on the sites that open inside it, except on Nexus Mods. You can switch that off in Settings.
 - **Picks a game for you** when you can't decide.

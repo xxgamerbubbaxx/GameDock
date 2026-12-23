@@ -2,6 +2,15 @@
 
 GameDock shows these under Settings, and once after each update. Newest first.
 
+## 0.7.0
+- Save backups: GameDock copies your saves before it installs a mod, and one click puts them back. You can also back up yourself on a game's new Saves tab.
+- Switch a mod off without removing it, and on again when you want it back.
+- See when a mod from Modrinth, Nexus Mods or Thunderstore has a newer version, and update it from the game's page.
+- Use GameDock with an Xbox controller.
+- Your year in games: most played games and hours, which you can copy as a picture.
+- A startup animation. You can switch it off in Settings.
+- If a feature breaks, it can now be switched off for a while without an update.
+
 ## 0.6.1
 - A download bar for mods. It shows how much has arrived, how fast it's going and about how long is left.
 - GameDock finds updates while it's open, and the Update button is always in view.

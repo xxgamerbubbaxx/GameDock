@@ -38,9 +38,18 @@ pub struct Plan {
     pub programs: Vec<PathBuf>,
     pub skipped: usize,
     pub project: String,
+    pub known: Known,
     /// The download, when GameDock fetched it itself. Deleted together with the plan.
     pub _download: Option<Staging>,
     pub _staging: Option<Staging>,
+}
+
+/// What a download's file name says about where it belongs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Known {
+    pub page: String,
+    pub version: String,
+    pub stamp: u64,
 }
 
 /// A temporary folder that disappears with the plan.
@@ -72,6 +81,10 @@ pub fn clear_staging(data: &Path) {
 
 /// `site` is the trusted site GameDock itself fetched the file from, if it did.
 pub fn prepare(data: &Path, file: &Path, target: &Target, site: Option<&'static str>) -> Result<Plan, String> {
+    look(data, file, target, site).map(|p| Plan { known: known_as(file, &p.origin), ..p })
+}
+
+fn look(data: &Path, file: &Path, target: &Target, site: Option<&'static str>) -> Result<Plan, String> {
     let origin = site.map_or_else(|| origin_of(file), Origin::Trusted);
     if let Origin::Untrusted(host) = &origin {
         return Err(format!("This file was downloaded from {host}, which isn't on the trusted list. Get the mod from one of the trusted sites instead."));
@@ -121,7 +134,7 @@ fn finish(name: String, origin: Origin, scan: Scan, root: PathBuf, files: Vec<(P
     let rels = || files.iter().map(|(_, rel)| rel);
     let replaces = rels().filter(|r| root.join(r).exists()).cloned().collect();
     let programs = rels().filter(|r| ["exe", "bat", "cmd", "ps1", "vbs", "js", "msi", "scr", "com", "lnk"].contains(&extension(r).as_str())).cloned().collect();
-    Plan { name, origin, scan, root, files, replaces, programs, skipped, project: String::new(), _download: None, _staging: staging }
+    Plan { name, origin, scan, root, files, replaces, programs, skipped, project: String::new(), known: Known::default(), _download: None, _staging: staging }
 }
 
 /// Thunderstore mods always carry these two files at the top.
@@ -250,6 +263,26 @@ pub fn title_from(file: &Path) -> String {
     s
 }
 
+/// Nexus names files "Mod-107-1-39-2-1764000000.zip" and Thunderstore "Author-Mod-1.2.3.zip".
+fn known_as(file: &Path, origin: &Origin) -> Known {
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let stem = stem.rsplit_once(" (").filter(|(_, n)| n.trim_end_matches(')').bytes().all(|b| b.is_ascii_digit())).map_or(stem.clone(), |(s, _)| s.to_string());
+    let parts: Vec<&str> = stem.split('-').collect();
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let last = parts.len() - 1;
+    match origin {
+        Origin::Trusted("Nexus Mods") if last >= 2 && digits(parts[last]) && parts[last].len() >= 9 => match (1..last).find(|i| digits(parts[*i])) {
+            Some(i) => Known { page: format!("nexus:{}", parts[i]), version: parts[i + 1..last].join("."), stamp: parts[last].parse().unwrap_or(0) },
+            None => Known::default(),
+        },
+        Origin::Trusted("Thunderstore") if last == 2 && parts[2].split('.').count() == 3 && parts[2].split('.').all(digits) => {
+            let plain = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if plain(parts[0]) && plain(parts[1]) { Known { page: format!("thunderstore:{}/{}", parts[0], parts[1]), version: parts[2].into(), stamp: 0 } } else { Known::default() }
+        }
+        _ => Known::default(),
+    }
+}
+
 fn is_reading(p: &Path) -> bool {
     ["txt", "md", "url", "pdf", "png", "jpg", "jpeg"].contains(&extension(p).as_str())
 }
@@ -370,6 +403,9 @@ pub fn install(data: &Path, state: &Mutex<State>, game_id: &str, plan: &Plan) ->
         root: plan.root.clone(),
         installed_at: now(),
         project: plan.project.clone(),
+        page: plan.known.page.clone(),
+        version: plan.known.version.clone(),
+        stamp: plan.known.stamp,
         ..Default::default()
     };
     for (src, rel) in &plan.files {
@@ -390,7 +426,7 @@ pub fn install(data: &Path, state: &Mutex<State>, game_id: &str, plan: &Plan) ->
         state.mods.pop();
         return Err(format!("Couldn't save the install record, so nothing was changed: {e}"));
     }
-    match copy_all(data, plan, &record) {
+    match copy_all(data, &plan.files, &record) {
         Ok(()) => Ok(record.name),
         Err(e) => {
             let left = take_out(data, &record);
@@ -405,17 +441,18 @@ pub fn install(data: &Path, state: &Mutex<State>, game_id: &str, plan: &Plan) ->
     }
 }
 
-fn copy_all(data: &Path, plan: &Plan, record: &InstalledMod) -> io::Result<()> {
-    fs::create_dir_all(&plan.root)?;
-    let real_root = fs::canonicalize(&plan.root)?;
+fn copy_all(data: &Path, files: &[(PathBuf, PathBuf)], record: &InstalledMod) -> io::Result<()> {
+    let root = &record.root;
+    fs::create_dir_all(root)?;
+    let real_root = fs::canonicalize(root)?;
     let backups = data.join("backups").join(&record.id);
     // Back up first, so a full disk is noticed before the game is touched.
-    for f in record.files.iter().filter(|f| f.had_original) {
-        copy_whole(&plan.root.join(&f.rel), &backups.join(&f.rel))?;
+    for f in record.files.iter().filter(|f| f.had_original && files.iter().any(|(_, rel)| *rel == f.rel)) {
+        copy_whole(&root.join(&f.rel), &backups.join(&f.rel))?;
     }
-    for (src, rel) in &plan.files {
-        let dest = plan.root.join(rel);
-        let parent = dest.parent().unwrap_or(&plan.root);
+    for (src, rel) in files {
+        let dest = root.join(rel);
+        let parent = dest.parent().unwrap_or(root);
         fs::create_dir_all(parent)?;
         if !fs::canonicalize(parent)?.starts_with(&real_root) {
             return Err(io::Error::other(format!("{} leads outside the game folder", rel.display())));
@@ -461,17 +498,16 @@ pub fn remove(data: &Path, state: &Mutex<State>, mod_id: &str, folder_now: Optio
     let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
     let at = state.mods.iter().position(|m| m.id == mod_id).ok_or("That mod is already gone.")?;
     let mut record = state.mods[at].clone();
-    if !record.root.is_dir() {
-        let Some(moved) = folder_now.filter(|d| d.is_dir()) else {
-            return Err(format!("Can't reach {}. If it's on another drive, connect it and try again.", record.root.display()));
-        };
-        let new_dirs = record.new_dirs.iter().filter_map(|d| Some(moved.join(d.strip_prefix(&record.root).ok()?))).collect();
-        record.new_dirs = new_dirs;
-        record.root = moved.to_path_buf();
+    // The game has nothing from a mod that is switched off.
+    if record.off {
+        state.mods.remove(at);
+        state.save(data).map_err(|e| format!("Couldn't save the list, so nothing was changed: {e}"))?;
+        forget_copies(data, &record.id);
+        return Ok((record.name, vec![]));
     }
-    let mine: Vec<String> = record.files.iter().map(|f| f.rel.to_string_lossy().to_lowercase()).collect();
-    if let Some(later) = state.mods[at + 1..].iter().find(|m| m.game_id == record.game_id && m.files.iter().any(|f| mine.contains(&f.rel.to_string_lossy().to_lowercase()))) {
-        return Err(format!("{} was installed on top of this mod. Remove {} first.", later.name, later.name));
+    reach(&mut record, folder_now)?;
+    if let Some(later) = on_top(&state.mods, at) {
+        return Err(format!("{later} was installed on top of this mod. Remove {later} first."));
     }
     let left = take_out(data, &record);
     let stuck: Vec<&PathBuf> = left.iter().filter(|l| l.1).map(|l| &l.0).collect();
@@ -482,9 +518,130 @@ pub fn remove(data: &Path, state: &Mutex<State>, mod_id: &str, folder_now: Optio
     state.save(data).map_err(|e| format!("The mod was removed, but the list couldn't be saved: {e}"))?;
     let left: Vec<PathBuf> = left.into_iter().map(|l| l.0).collect();
     if left.is_empty() {
-        let _ = fs::remove_dir_all(data.join("backups").join(&record.id));
+        forget_copies(data, &record.id);
     }
     Ok((record.name, left))
+}
+
+fn forget_copies(data: &Path, id: &str) {
+    for kind in ["backups", "off"] {
+        let _ = fs::remove_dir_all(data.join(kind).join(id));
+    }
+}
+
+/// Follows a game that was moved to another folder since the mod went in.
+fn reach(record: &mut InstalledMod, folder_now: Option<&Path>) -> Result<(), String> {
+    if record.root.is_dir() {
+        return Ok(());
+    }
+    let Some(moved) = folder_now.filter(|d| d.is_dir()) else {
+        return Err(format!("Can't reach {}. If it's on another drive, connect it and try again.", record.root.display()));
+    };
+    record.new_dirs = record.new_dirs.iter().filter_map(|d| Some(moved.join(d.strip_prefix(&record.root).ok()?))).collect();
+    record.root = moved.to_path_buf();
+    Ok(())
+}
+
+/// The name of a mod that went in later and shares a file with this one.
+fn on_top(mods: &[InstalledMod], at: usize) -> Option<String> {
+    let low = |f: &ModFile| f.rel.to_string_lossy().to_lowercase();
+    let mine: Vec<String> = mods[at].files.iter().map(low).collect();
+    let later = mods[at + 1..].iter().find(|m| !m.off && m.game_id == mods[at].game_id && m.files.iter().any(|f| mine.contains(&low(f))));
+    later.map(|m| m.name.clone())
+}
+
+// ---------------------------------------------------------------- switching mods off and on
+
+/// Switches a mod off or on. While it is off its files wait in GameDock's folder and the game's own are back.
+pub fn set_on(data: &Path, state: &Mutex<State>, mod_id: &str, on: bool, folder_now: Option<&Path>) -> Result<String, String> {
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    let at = state.mods.iter().position(|m| m.id == mod_id).ok_or("That mod is already gone.")?;
+    let mut record = state.mods[at].clone();
+    if record.off != on {
+        return Ok(record.name);
+    }
+    reach(&mut record, folder_now)?;
+    let store = data.join("off").join(&record.id);
+    let unsaved = |e: io::Error| format!("The list of mods couldn't be saved: {e}");
+    if !on {
+        if let Some(later) = on_top(&state.mods, at) {
+            return Err(format!("{later} was installed on top of this mod. Switch {later} off first."));
+        }
+        // Copy everything out before the game is touched. A file someone edited stays where it is.
+        for f in &record.files {
+            let from = record.root.join(&f.rel);
+            if hash_of(&from).ok().as_ref() == Some(&f.hash) {
+                copy_whole(&from, &store.join(&f.rel)).map_err(|e| format!("Couldn't set the mod's files aside, so nothing was changed: {e}"))?;
+            }
+        }
+        let left = take_out(data, &record);
+        if let Some((file, _)) = left.iter().find(|l| l.1) {
+            return Err(format!("Couldn't finish switching {} off. Close the game and try again. Stuck on {}", record.name, file.display()));
+        }
+        record.off = true;
+        let name = record.name.clone();
+        state.mods[at] = record;
+        state.save(data).map_err(unsaved)?;
+        return Ok(name);
+    }
+    let mut files = Vec::new();
+    for f in &mut record.files {
+        let (from, to) = (store.join(&f.rel), record.root.join(&f.rel));
+        if from.is_file() {
+            f.had_original = to.exists();
+            files.push((from, f.rel.clone()));
+        } else if !to.exists() {
+            return Err(format!("Some files of {} are missing. Remove it and install it again.", record.name));
+        }
+    }
+    record.new_dirs = missing_dirs(&record.root, files.iter().map(|(_, rel)| rel));
+    record.off = false;
+    let before = state.mods.clone();
+    // It goes in last, so it now sits on top of the others.
+    state.mods.remove(at);
+    state.mods.push(record.clone());
+    if let Err(e) = state.save(data) {
+        state.mods = before;
+        return Err(format!("Couldn't save the list, so nothing was changed: {e}"));
+    }
+    match copy_all(data, &files, &record) {
+        Ok(()) => {
+            let _ = fs::remove_dir_all(&store);
+            Ok(record.name)
+        }
+        Err(e) => {
+            if !take_out(data, &record).iter().any(|l| l.1) {
+                state.mods = before;
+            }
+            let _ = state.save(data);
+            Err(format!("Couldn't switch {} on: {e}. Close the game and try again.", record.name))
+        }
+    }
+}
+
+/// Installs a mod in place of an older version of itself, if there is one. The old one only goes
+/// for good once the new one is in.
+pub fn install_newer(data: &Path, state: &Mutex<State>, game_id: &str, plan: &Plan, folder_now: Option<&Path>) -> Result<String, String> {
+    let same = |m: &&InstalledMod| {
+        // One page can hold several files that belong together, so the name has to match as well.
+        let page = !plan.known.page.is_empty() && m.page == plan.known.page && m.name.eq_ignore_ascii_case(&plan.name);
+        m.game_id == game_id && (page || (!plan.project.is_empty() && m.project == plan.project))
+    };
+    let old = state.lock().unwrap_or_else(|e| e.into_inner()).mods.iter().find(same).map(|m| (m.id.clone(), m.off));
+    let Some((old, was_off)) = old else { return install(data, state, game_id, plan) };
+    set_on(data, state, &old, false, folder_now)?;
+    match install(data, state, game_id, plan) {
+        Ok(name) => {
+            remove(data, state, &old, folder_now)?;
+            Ok(name)
+        }
+        Err(e) => {
+            if !was_off {
+                set_on(data, state, &old, true, folder_now).map_err(|e2| format!("{e} The old version is switched off: {e2}"))?;
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Puts the game back. Returns (file, true if an error stopped us / false if deliberately kept).
@@ -589,6 +746,83 @@ mod tests {
     }
     impl Drop for Lab {
         fn drop(&mut self) { let _ = fs::remove_dir_all(&self.dir); }
+    }
+
+    #[test]
+    fn mods_switch_off_and_on_again() {
+        let top = std::env::temp_dir().join(format!("gamedock-switch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        let (data, game) = (top.join("data"), top.join("game"));
+        let put = |p: PathBuf, text: &str| {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        let get = |p: &str| fs::read_to_string(game.join(p)).ok();
+        put(game.join("a.dll"), "original");
+        let state = Mutex::new(State::default());
+        let plan = |name: &str, version: &str, files: &[(&str, &str)]| {
+            let from = top.join("mods").join(name).join(version);
+            let files = files.iter().map(|(rel, text)| { put(from.join(rel), text); (from.join(rel), PathBuf::from(rel)) }).collect();
+            let known = Known { page: "nexus:1".into(), version: version.into(), stamp: 1 };
+            Plan { known, ..finish(name.into(), Origin::Trusted("Nexus Mods"), Scan::Clean, game.clone(), files, 0, None) }
+        };
+        let id = |n: usize| state.lock().unwrap().mods[n].id.clone();
+        let switch = |id: &str, on| set_on(&data, &state, id, on, None);
+
+        install(&data, &state, "g", &plan("One", "1", &[("a.dll", "one"), (r"new\b.ini", "settings"), (r"new\c.dll", "c")])).unwrap();
+        let one = id(0);
+        switch(&one, false).unwrap();
+        assert_eq!((get("a.dll").as_deref(), game.join("new").exists()), (Some("original"), false));
+        switch(&one, false).unwrap(); // again changes nothing
+        switch(&one, true).unwrap();
+        assert_eq!((get("a.dll").as_deref(), get(r"new\c.dll").as_deref()), (Some("one"), Some("c")));
+
+        // Settings that someone edited survive.
+        put(game.join(r"new\b.ini"), "edited");
+        switch(&one, false).unwrap();
+        assert_eq!((get(r"new\b.ini").as_deref(), get(r"new\c.dll")), (Some("edited"), None));
+        switch(&one, true).unwrap();
+        assert_eq!((get(r"new\b.ini").as_deref(), get(r"new\c.dll").as_deref()), (Some("edited"), Some("c")));
+
+        // A mod on top has to go off first. Switched off, it no longer stands in the way.
+        install(&data, &state, "g", &plan("Two", "1", &[("a.dll", "two")])).unwrap();
+        let two = id(1);
+        assert!(switch(&one, false).unwrap_err().contains("Two"));
+        switch(&two, false).unwrap();
+        switch(&one, false).unwrap();
+        assert_eq!(get("a.dll").as_deref(), Some("original"));
+        switch(&two, true).unwrap();
+        switch(&one, true).unwrap();
+        assert_eq!((get("a.dll").as_deref(), id(1) == one), (Some("one"), true), "the last one switched on wins");
+        switch(&one, false).unwrap();
+        assert_eq!(get("a.dll").as_deref(), Some("two"));
+        remove(&data, &state, &one, None).unwrap();
+        assert!(!data.join("off").join(&one).exists());
+
+        // A newer version takes the old one's place, and a failed one doesn't.
+        install_newer(&data, &state, "g", &plan("Two", "2", &[("a.dll", "two new"), ("d.dll", "d")]), None).unwrap();
+        assert_eq!((state.lock().unwrap().mods.len(), get("a.dll").as_deref()), (1, Some("two new")));
+        fs::create_dir_all(game.join("folder")).unwrap();
+        assert!(install_newer(&data, &state, "g", &plan("Two", "3", &[("folder", "x")]), None).is_err());
+        assert_eq!((state.lock().unwrap().mods.len(), get("a.dll").as_deref()), (1, Some("two new")));
+        install_newer(&data, &state, "g", &plan("Two extra", "1", &[("e.dll", "e")]), None).unwrap();
+        assert_eq!(state.lock().unwrap().mods.len(), 2, "another file from the same page stays beside it");
+        let (a, b) = (id(0), id(1));
+        remove(&data, &state, &b, None).unwrap();
+        remove(&data, &state, &a, None).unwrap();
+        assert_eq!((get("a.dll").as_deref(), get("d.dll")), (Some("original"), None));
+        fs::remove_dir_all(&top).unwrap();
+    }
+
+    #[test]
+    fn file_names_tell_where_a_mod_is_from() {
+        let of = |name: &str, site: &'static str| known_as(Path::new(name), &Origin::Trusted(site));
+        assert_eq!(of("Cyber Engine Tweaks-107-1-39-2-1764000000.zip", "Nexus Mods"), Known { page: "nexus:107".into(), version: "1.39.2".into(), stamp: 1_764_000_000 });
+        assert_eq!(of("Half-Life-9-1-1700000000 (1).7z", "Nexus Mods").page, "nexus:9");
+        assert_eq!(of("denikson-BepInExPack_Valheim-5.4.2333.zip", "Thunderstore"), Known { page: "thunderstore:denikson/BepInExPack_Valheim".into(), version: "5.4.2333".into(), stamp: 0 });
+        for (name, site) in [("plain.zip", "Nexus Mods"), ("a-b.zip", "Thunderstore"), ("a-..-1.2.3.zip", "Thunderstore"), ("Mod-1-2-1764000000.zip", "GameBanana"), ("", "Nexus Mods")] {
+            assert_eq!(of(name, site), Known::default(), "{name}");
+        }
     }
 
     #[test]

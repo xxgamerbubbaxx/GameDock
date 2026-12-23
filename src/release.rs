@@ -5,6 +5,7 @@
 //! offered the new version in their app and choose for themselves when to take it.
 
 use super::*;
+use crate::switches::{FEATURES, Off, Switches};
 use serde_json::{Value, json};
 
 const API: &str = "https://api.github.com/repos/xxgamerbubbaxx/GameDock";
@@ -245,7 +246,11 @@ fn ask(net: &ureq::Agent, key: Option<&str>, url: &str, body: Option<(&str, Valu
             r.config().http_status_as_error(false).build().call()
         }
         Some((method, v)) => {
-            let mut r = if method == "PATCH" { net.patch(url) } else { net.post(url) };
+            let mut r = match method {
+                "PATCH" => net.patch(url),
+                "PUT" => net.put(url),
+                _ => net.post(url),
+            };
             r = r.header("Accept", "application/vnd.github+json").header("Content-Type", "application/json");
             if let Some(k) = key {
                 r = r.header("Authorization", sign(k));
@@ -344,6 +349,194 @@ fn ended(runs: &Value) -> Option<Step> {
         ("completed", _) => Some(Step::Failed("GitHub couldn't build it, so nobody got it. Ask Claude to look at what went wrong.".into())),
         _ => None,
     }
+}
+
+// ---------------------------------------------------------------- switching features off
+
+/// The page with a switch for each feature.
+#[derive(Default)]
+pub struct Board {
+    note: String,
+    asked: bool,
+    now: Arc<Mutex<Now>>,
+}
+
+#[derive(Clone, Default)]
+struct Now {
+    list: Option<Switches>,
+    busy: bool,
+    trouble: Option<String>,
+}
+
+impl Board {
+    fn work(&self, ctx: &Context, job: impl FnOnce() -> Result<Switches, String> + Send + 'static) {
+        let (now, ctx) = (self.now.clone(), ctx.clone());
+        {
+            let mut n = now.lock().unwrap_or_else(|e| e.into_inner());
+            (n.busy, n.trouble) = (true, None);
+        }
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).unwrap_or(Err("Something went wrong. Try again.".into()));
+            let mut n = now.lock().unwrap_or_else(|e| e.into_inner());
+            n.busy = false;
+            match result {
+                Ok(list) => n.list = Some(list),
+                Err(e) => n.trouble = Some(e),
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, net: &ureq::Agent, acts: &mut Vec<Act>) {
+        let ctx = ui.ctx().clone();
+        #[allow(unused_mut)]
+        let mut key = key::read(KEY_NAME);
+        #[cfg(feature = "shots")]
+        if let Ok(k) = std::env::var("GAMEDOCK_KEY") {
+            key = Some(k).filter(|k| !k.is_empty());
+        }
+        if !std::mem::replace(&mut self.asked, true) {
+            let (net, key) = (net.clone(), key.clone());
+            self.work(&ctx, move || read_switches(&net, API, key.as_deref()).map(|r| r.0));
+        }
+        #[cfg(feature = "shots")]
+        if let Some(s) = std::env::var("GAMEDOCK_SWITCHES").ok().and_then(|t| Switches::parse(&t)) {
+            *self.now.lock().unwrap() = Now { list: Some(s), ..Default::default() };
+        }
+        let now = self.now.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        ScrollArea::vertical().id_salt("switches").auto_shrink(false).show(ui, |ui| {
+            ui.set_max_width((ui.available_width() - 4.0).min(860.0));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Switch features off").font(title(26.0)));
+                if now.busy {
+                    ui.add(Spinner::new().size(20.0).color(accent_color()));
+                }
+            });
+            ui.add(Label::new(RichText::new("For when something has a bug. It goes off for everyone who has 0.7.0 or newer, within about half an hour, and nobody has to update. People see that it's being fixed.").color(dim_color())).wrap());
+            ui.add(Label::new(RichText::new("The next version you release has it back by itself, so the fix reaches people as soon as they update. Everything stays on in GameDock Dev, so you can test the fix.").color(dim_color())).wrap());
+            ui.add_space(4.0);
+            if let Some(t) = &now.trouble {
+                note(ui, icon::WARNING, BAD, t);
+            }
+            if key.is_none() {
+                note(ui, icon::SHIELD, accent_color(), "Connect GitHub first. It's the same key as for releasing.");
+                if button(ui, icon::OPEN, "Connect GitHub", Kind::Primary).clicked() {
+                    acts.push(Act::Release);
+                }
+                return;
+            }
+            let Some(list) = &now.list else {
+                if !now.busy && button(ui, icon::REFRESH, "Try again", Kind::Plain).clicked() {
+                    self.asked = false;
+                }
+                return;
+            };
+            look::field(ui, icon::EDIT, "switch-note", &mut self.note, "A note for people, if you want (write it before switching off)", ui.available_width(), 160);
+            ui.add_space(4.0);
+            for f in &FEATURES {
+                let off = list.off.get(f.id);
+                Frame::new().fill(card_color()).stroke(Stroke::new(1.0, if off.is_some() { BAD } else { line_color() })).corner_radius(8.0).inner_margin(Margin::symmetric(18, 11)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add_enabled_ui(!now.busy, |ui| switch(ui, off.is_none(), f.name)).inner {
+                                let (net, key, note, on) = (net.clone(), key.clone().unwrap_or_default(), self.note.trim().to_string(), off.is_some());
+                                self.work(&ctx, move || set_switch(&net, API, &key, f.id, f.name, on, &note));
+                                self.note.clear();
+                            }
+                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(RichText::new(f.name).font(bold(14.5)));
+                                let text = match off {
+                                    Some(o) => format!("Off for everyone up to version {}. {}", o.up_to, o.note),
+                                    None => f.about.to_string(),
+                                };
+                                ui.add(Label::new(RichText::new(text).color(if off.is_some() { BAD } else { dim_color() }).font(body(13.0))).wrap());
+                            });
+                        });
+                    });
+                });
+            }
+            ui.add_space(20.0);
+        });
+    }
+}
+
+const SWITCH_FILE: &str = "/contents/switches.json";
+
+/// The list as GitHub has it now, and the file's id, which is needed to change it.
+fn read_switches(net: &ureq::Agent, api: &str, key: Option<&str>) -> Result<(Switches, Option<String>), String> {
+    let (status, v) = ask(net, key, &format!("{api}{SWITCH_FILE}?ref=switches"), None)?;
+    match status {
+        200 => {
+            let text = v["content"].as_str().and_then(from_base64).and_then(|b| String::from_utf8(b).ok());
+            let list = text.as_deref().and_then(Switches::parse).ok_or("The list on GitHub can't be read. Ask Claude to look at it.")?;
+            Ok((list, v["sha"].as_str().map(str::to_string)))
+        }
+        404 => Ok(Default::default()),
+        s => Err(refused(s, &v).replace(" Nothing was released.", "")),
+    }
+}
+
+/// Switches one feature on or off for everyone. The list has a branch of its own, so this never
+/// starts a release or gets in the way of one.
+fn set_switch(net: &ureq::Agent, api: &str, key: &str, id: &str, name: &str, on: bool, note: &str) -> Result<Switches, String> {
+    let get = |path: &str| ask(net, Some(key), &format!("{api}{path}"), None);
+    let send = |method: &str, path: &str, v: Value| -> Result<Value, String> {
+        let (status, v) = ask(net, Some(key), &format!("{api}{path}"), Some((method, v)))?;
+        if (200..300).contains(&status) { Ok(v) } else { Err(refused(status, &v).replace("released", "changed")) }
+    };
+    let (mut list, file) = read_switches(net, api, Some(key))?;
+    if on {
+        list.off.remove(id);
+    } else {
+        // Up to what people have, not what is still being worked on here: that is where the fix goes.
+        let (status, v) = get("/releases?per_page=20")?;
+        let newest = v.as_array().into_iter().flatten().filter_map(|r| r["tag_name"].as_str()).map(|t| t.trim_start_matches('v')).max_by_key(|t| updater::numbers(t));
+        let up_to = newest.filter(|t| status == 200 && updater::numbers(t).is_some()).ok_or("Couldn't find out which version is out now. Try again.")?.to_string();
+        list.off.insert(id.into(), Off { up_to, note: note.into() });
+    }
+    if get("/git/ref/heads/switches")?.0 == 404 {
+        let (_, main) = get("/git/ref/heads/main")?;
+        let sha = main["object"]["sha"].as_str().ok_or("GitHub sent an answer I couldn't read. Nothing was changed.")?;
+        send("POST", "/git/refs", json!({ "ref": "refs/heads/switches", "sha": sha }))?;
+    }
+    let (_, repo) = get("")?;
+    let (login, number) = (repo["owner"]["login"].as_str().unwrap_or("xxgamerbubbaxx"), repo["owner"]["id"].as_u64().unwrap_or(0));
+    let me = json!({ "name": login, "email": format!("{number}+{login}@users.noreply.github.com") });
+    let text = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
+    let mut body = json!({ "message": format!("Switch {} {name}", if on { "on" } else { "off" }), "content": to_base64(text.as_bytes()), "branch": "switches", "author": me, "committer": me });
+    if let Some(sha) = file {
+        body["sha"] = json!(sha);
+    }
+    send("PUT", SWITCH_FILE, body)?;
+    Ok(list)
+}
+
+const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn to_base64(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= c.len() { LETTERS[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+fn from_base64(text: &str) -> Option<Vec<u8>> {
+    let (mut out, mut bits, mut have) = (Vec::new(), 0u32, 0);
+    for b in text.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=') {
+        bits = bits << 6 | LETTERS.iter().position(|l| *l == b)? as u32;
+        have += 6;
+        if have >= 8 {
+            have -= 8;
+            out.push((bits >> have) as u8);
+            bits &= (1 << have) - 1;
+        }
+    }
+    Some(out)
 }
 
 /// The key lives in Windows' own password store.
@@ -482,6 +675,44 @@ mod tests {
             assert!(!log.iter().any(|l| l.0.starts_with("PATCH")), "{what} must not release anything");
         }
         assert!(try_with(&[("PATCH /git/refs/heads/main", 422, json!({ "message": "not a fast forward" }))]).0.unwrap_err().contains("fast forward"));
+    }
+
+    #[test]
+    fn a_feature_goes_off_and_on() {
+        for t in ["", "a", "ab", "abc", "{\"off\":{}} \u{e9}"] {
+            assert_eq!(from_base64(&to_base64(t.as_bytes())).unwrap(), t.as_bytes());
+        }
+        assert_eq!(to_base64(b"hello"), "aGVsbG8=");
+        assert_eq!(from_base64("aGVs\nbG8="), Some(b"hello".to_vec()));
+
+        let tags = json!([{ "tag_name": "v0.6.9" }, { "tag_name": "v0.10.0" }, { "tag_name": "odd" }]);
+        let first = vec![
+            ("GET /contents/switches.json?ref=switches", 404, json!({})), ("GET /releases?per_page=20", 200, tags.clone()),
+            ("GET /git/ref/heads/switches", 404, json!({})), ("GET /git/ref/heads/main", 200, json!({ "object": { "sha": "m" } })),
+            ("POST /git/refs", 201, json!({})), ("GET ", 200, json!({ "owner": { "login": "someone", "id": 7 } })), ("GET /", 200, json!({ "owner": { "login": "someone", "id": 7 } })),
+            ("PUT /contents/switches.json", 201, json!({})),
+        ];
+        let (url, log) = pretend(first);
+        let net = ureq::agent();
+        let list = set_switch(&net, &url, "github_pat_test", "mods", "Installing mods", false, "Fixing it.").unwrap();
+        assert_eq!(list.off["mods"], Off { up_to: "0.10.0".into(), note: "Fixing it.".into() });
+        let put = log.lock().unwrap().iter().find(|l| l.0.starts_with("PUT")).unwrap().1.clone();
+        assert_eq!((&put["branch"], &put["message"], put.get("sha")), (&json!("switches"), &json!("Switch off Installing mods"), None));
+        let stored = put["content"].as_str().unwrap().to_string();
+        assert_eq!(Switches::parse(&String::from_utf8(from_base64(&stored).unwrap()).unwrap()), Some(list));
+
+        // On again, with the file already there.
+        let again = vec![
+            ("GET /contents/switches.json?ref=switches", 200, json!({ "content": stored, "sha": "f1" })), ("GET /git/ref/heads/switches", 200, json!({})),
+            ("GET ", 200, json!({})), ("GET /", 200, json!({})), ("PUT /contents/switches.json", 200, json!({})),
+        ];
+        let (url, log) = pretend(again);
+        assert!(set_switch(&net, &url, "github_pat_test", "mods", "Installing mods", true, "").unwrap().off.is_empty());
+        let log = log.lock().unwrap().clone();
+        assert_eq!(log.iter().find(|l| l.0.starts_with("PUT")).unwrap().1["sha"], "f1");
+        assert!(!log.iter().any(|l| l.0.contains("heads/main") || l.0.starts_with("POST")), "the app's own code is left alone");
+        let (url, _) = pretend(vec![("GET /contents/switches.json?ref=switches", 401, json!({}))]);
+        assert!(set_switch(&net, &url, "github_pat_test", "mods", "", true, "").unwrap_err().contains("doesn't accept"));
     }
 
     #[test]

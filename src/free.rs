@@ -106,7 +106,7 @@ fn epic(j: &Value, now: u64) -> (Vec<Free>, Vec<Free>) {
 }
 
 /// "2026-12-24T16:00:00.000Z" as Unix seconds.
-fn iso(text: &str) -> Option<u64> {
+pub fn iso(text: &str) -> Option<u64> {
     let n = |a: usize, b: usize| text.get(a..b)?.parse::<i64>().ok();
     let (year, month, day) = (n(0, 4)?, n(5, 7)?, n(8, 10)?);
     // Days since 1970, counting years from March so the leap day comes last.

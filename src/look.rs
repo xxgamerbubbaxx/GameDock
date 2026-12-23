@@ -172,6 +172,8 @@ pub mod icon {
     pub const PICTURE: &str = "\u{E8B9}";
     pub const PLUGIN: &str = "\u{ECAA}";
     pub const TIP: &str = "\u{EA80}";
+    pub const SAVE: &str = "\u{E74E}";
+    pub const UNDO: &str = "\u{E7A7}";
     pub const GIFT: &str = "\u{E719}";
     pub const FRIENDS: &str = "\u{E716}";
     pub const PERSON: &str = "\u{E77B}";
@@ -385,7 +387,31 @@ pub fn progress_bar(ui: &mut Ui, part: Option<f32>) {
     }
 }
 
+/// Scrolls to what just got the focus. Moving with arrows or a controller can lead out of sight.
+fn follow_focus(ui: &Ui, resp: &Response, rect: Rect) {
+    if !ui.memory(|m| m.has_focus(resp.id)) {
+        return;
+    }
+    // egui's own "gained focus" stays silent for arrow keys, so remember who had it last.
+    let last = Id::unique("last-focus");
+    let new = ui.data_mut(|d| {
+        let new = d.get_temp::<Id>(last) != Some(resp.id);
+        d.insert_temp(last, resp.id);
+        new
+    });
+    if new && !ui.clip_rect().contains_rect(rect) {
+        ui.scroll_to_rect(rect.expand(30.0), None);
+    }
+}
+
+/// Whether to draw something at all.
+pub fn in_sight(ui: &Ui, resp: &Response, rect: Rect) -> bool {
+    follow_focus(ui, resp, rect);
+    ui.is_rect_visible(rect)
+}
+
 pub fn focus_ring(ui: &Ui, resp: &Response, rect: Rect) {
+    follow_focus(ui, resp, rect);
     if resp.has_focus() {
         ui.painter().rect_stroke(rect.expand(2.0), 8.0, Stroke::new(2.0, ink_color()), StrokeKind::Outside);
     }

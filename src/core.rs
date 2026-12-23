@@ -1,7 +1,7 @@
 //! Shared data types, saved state and small text helpers.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -80,6 +80,25 @@ pub struct State {
     /// 0 to 100: how much the background photo is darkened. None when there is no photo.
     pub photo_dark: Option<u8>,
     pub show_ads: bool,
+    /// Saves are copied before a mod goes in, unless someone switched that off.
+    pub no_save_backup: bool,
+    /// Save folders that people picked themselves, by game.
+    pub save_dirs: HashMap<String, PathBuf>,
+    /// Play time as the stores last reported it, to notice what was added since.
+    pub totals: HashMap<String, u64>,
+    /// Minutes played per year and game, counted by GameDock itself.
+    pub diary: BTreeMap<u16, HashMap<String, u64>>,
+    pub counting_since: u64,
+    pub no_intro: bool,
+    pub discord: Option<Discord>,
+}
+
+/// What someone who signed in with Discord wants to see here. Nothing else is kept.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Discord {
+    pub name: String,
+    pub picture: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -119,6 +138,16 @@ pub struct InstalledMod {
     /// Which Modrinth project this is, so it isn't installed twice.
     #[serde(default)]
     pub project: String,
+    /// Switched off: its files wait in GameDock's own folder.
+    #[serde(default)]
+    pub off: bool,
+    /// The mod's page, such as "nexus:107", with the version and upload time from the file's name.
+    #[serde(default)]
+    pub page: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub stamp: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -252,9 +281,14 @@ pub fn month_and_day() -> (u16, u16) {
     if let Some(d) = std::env::var("GAMEDOCK_DATE").ok().and_then(|d| d.parse::<u16>().ok()) {
         return (d / 100, d % 100);
     }
+    let (_, month, day) = today();
+    (month, day)
+}
+
+pub fn today() -> (u16, u16, u16) {
     let mut t = unsafe { std::mem::zeroed() };
     unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
-    (t.wMonth, t.wDay)
+    (t.wYear, t.wMonth, t.wDay)
 }
 
 pub fn is_christmas((month, day): (u16, u16)) -> bool {
