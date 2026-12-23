@@ -3,11 +3,19 @@
 // It knows a display name, a friend code, who is friends with whom, and what someone is playing
 // right now. There are no emails or passwords: each copy of GameDock holds a random key, and
 // only a fingerprint of that key is stored here.
+//
+// People who want the same friends and settings on every PC can make an account. That adds a few
+// settings and nothing about who they are. Another PC joins with a code that works once.
 
 const ONLINE_FOR = 150; // seconds since the app last checked in
 const MAX_LINKS = 300;
 const ADDS_A_DAY = 40;
 const JOINS_A_DAY = 10; // per internet connection
+const ACCOUNTS_A_DAY = 10; // per internet connection
+const CODES_A_DAY = 30; // tries per internet connection
+const PAIR_FOR = 600; // seconds
+const MAX_PCS = 20;
+const MAX_SETTINGS = 20000;
 const LETTERS = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"; // no 0/O or 1/I/L
 
 const TABLES = [
@@ -22,6 +30,13 @@ const TABLES = [
   `CREATE TABLE IF NOT EXISTS blocks (who INTEGER NOT NULL, whom INTEGER NOT NULL, PRIMARY KEY (who, whom))`,
   `CREATE INDEX IF NOT EXISTS blocks_whom ON blocks (whom)`,
   `CREATE TABLE IF NOT EXISTS joins (place TEXT PRIMARY KEY, day INTEGER NOT NULL, count INTEGER NOT NULL)`,
+  // person is empty until someone with an account turns friends on.
+  // recovery and pair are fingerprints of codes, like the keys.
+  `CREATE TABLE IF NOT EXISTS accounts (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, person INTEGER UNIQUE, recovery TEXT NOT NULL UNIQUE, pair TEXT UNIQUE,
+     pair_until INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL DEFAULT '{}', version INTEGER NOT NULL DEFAULT 0)`,
+  `CREATE TABLE IF NOT EXISTS pcs (id INTEGER PRIMARY KEY AUTOINCREMENT, secret TEXT NOT NULL UNIQUE, account INTEGER NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS pcs_account ON pcs (account)`,
 ];
 let ready = false;
 
@@ -63,12 +78,12 @@ async function fingerprint(text) {
   return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function newCode() {
+function newCode(length = 8) {
   let code = "";
-  while (code.length < 8) {
+  while (code.length < length) {
     for (const b of crypto.getRandomValues(new Uint8Array(16))) {
       // Bytes past the last full set would make some letters more likely.
-      if (b < 248 && code.length < 8) code += LETTERS[b % 31];
+      if (b < 248 && code.length < length) code += LETTERS[b % 31];
     }
   }
   return code;
@@ -76,25 +91,189 @@ function newCode() {
 
 const pair = (x, y) => (x < y ? [x, y] : [y, x]);
 
-async function join(db, request, body) {
-  const name = nameFrom(body);
+const newKey = () => [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+/** Counts what one internet connection does in a day. */
+async function limit(db, request, kind, most, text) {
   const ip = request.headers.get("CF-Connecting-IP") || "unknown";
   // One home usually has a whole block of IPv6 addresses.
-  const place = await fingerprint(today() + "|" + (ip.includes(":") ? ip.split(":").slice(0, 4).join(":") : ip));
+  const place = await fingerprint(kind + today() + "|" + (ip.includes(":") ? ip.split(":").slice(0, 4).join(":") : ip));
   await db.prepare("DELETE FROM joins WHERE day < ?1").bind(today()).run();
   const { count } = await db
     .prepare("INSERT INTO joins VALUES (?1, ?2, 1) ON CONFLICT (place) DO UPDATE SET count = count + 1 RETURNING count")
     .bind(place, today())
     .first();
-  if (count > JOINS_A_DAY) refuse("Too many people joined from this connection today. Try again tomorrow.", 429);
+  if (count > most) refuse(text, 429);
+}
 
-  const key = [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, "0")).join("");
+/** Who a key belongs to: a person with friends, an account, both or neither. */
+async function whose(db, request) {
+  const key = (request.headers.get("Authorization") || "").replace(/^Bearer /, "");
+  if (!key) return {};
+  const secret = await fingerprint(key);
+  const account = await db.prepare("SELECT a.* FROM pcs p JOIN accounts a ON a.id = p.account WHERE p.secret = ?1").bind(secret).first();
+  if (account) {
+    const me = account.person && (await db.prepare("SELECT * FROM people WHERE id = ?1").bind(account.person).first());
+    return { key, secret, account, me };
+  }
+  return { key, secret, me: await db.prepare("SELECT * FROM people WHERE secret = ?1").bind(secret).first() };
+}
+
+async function join(db, request, body) {
+  const name = nameFrom(body);
+  const { key: own, account, me } = await whose(db, request);
+  if (account && me) return { key: own, ...(await view(db, me)) };
+  await limit(db, request, "", JOINS_A_DAY, "Too many people joined from this connection today. Try again tomorrow.");
+  // With an account, the account's own keys are what counts, so nobody ever sees this one.
+  const key = newKey();
   const made = await db
     .prepare("INSERT INTO people (code, secret, name, seen) VALUES (?1, ?2, ?3, ?4) RETURNING *")
     .bind(newCode(), await fingerprint(key), name, now())
     .first();
-  return { key, ...(await view(db, made)) };
+  if (!account) return { key, ...(await view(db, made)) };
+  const mine = await db.prepare("UPDATE accounts SET person = ?1 WHERE id = ?2 AND person IS NULL").bind(made.id, account.id).run();
+  if (!mine.meta.changes) {
+    // Another PC turned friends on at the same moment. Use that one.
+    await db.prepare("DELETE FROM people WHERE id = ?1").bind(made.id).run();
+    const other = await db.prepare("SELECT p.* FROM accounts a JOIN people p ON p.id = a.person WHERE a.id = ?1").bind(account.id).first();
+    if (!other) refuse("That didn't work. Try again.", 409);
+    return { key: own, ...(await view(db, other)) };
+  }
+  return { key: own, ...(await view(db, made)) };
 }
+
+const settings = (a) => ({ data: JSON.parse(a.data), version: a.version, friends: !!a.person });
+const account = (db, id) => db.prepare("SELECT * FROM accounts WHERE id = ?1").bind(id).first();
+const typed = (value) => String(value ?? "").toUpperCase().replace(/[^0-9A-Z]/g, "");
+
+/** Lets the asking PC into an account. Friends made on it before come along. */
+async function letIn(db, request, id) {
+  const here = await whose(db, request);
+  if (here.me && !here.account) {
+    const linked = await db.prepare("UPDATE accounts SET person = ?1 WHERE id = ?2 AND person IS NULL").bind(here.me.id, id).run();
+    // From now on only the account's keys open this list.
+    if (linked.meta.changes) await db.prepare("UPDATE people SET secret = ?1 WHERE id = ?2").bind(await fingerprint(newKey()), here.me.id).run();
+    else await merge(db, here.me.id, (await account(db, id)).person);
+  }
+  const key = newKey();
+  await db.batch([
+    db.prepare("INSERT INTO pcs (secret, account) VALUES (?1, ?2)").bind(await fingerprint(key), id),
+    db.prepare("DELETE FROM pcs WHERE account = ?1 AND id NOT IN (SELECT id FROM pcs WHERE account = ?1 ORDER BY id DESC LIMIT ?2)").bind(id, MAX_PCS),
+  ]);
+  return { key, ...settings(await account(db, id)) };
+}
+
+/** Makes an account on the first PC. */
+async function start(db, request) {
+  await limit(db, request, "account", ACCOUNTS_A_DAY, "Too many accounts were made from this connection today. Try again tomorrow.");
+  const recovery = newCode(20);
+  const { id } = await db.prepare("INSERT INTO accounts (recovery) VALUES (?1) RETURNING id").bind(await fingerprint(recovery)).first();
+  return { recovery, ...(await letIn(db, request, id)) };
+}
+
+/** Joins an account with the code from another PC, or with the recovery code. */
+async function use(db, request, body) {
+  await limit(db, request, "code", CODES_A_DAY, "Too many codes were tried from this connection today. Try again tomorrow.");
+  const code = typed(body.code);
+  const print = await fingerprint(code);
+  let found = null;
+  if (code.length === 8) {
+    // Taking the code and using it up is one step, so it can't let two PCs in.
+    found = await db.prepare("UPDATE accounts SET pair = NULL WHERE pair = ?1 AND pair_until > ?2 RETURNING id").bind(print, now()).first();
+    if (!found) refuse("That code doesn't work. Codes last 10 minutes and work once, so get a new one on your other PC.", 404);
+  } else if (code.length === 20) {
+    found = await db.prepare("SELECT id FROM accounts WHERE recovery = ?1").bind(print).first();
+    if (!found) refuse("That recovery code doesn't belong to an account. Check every letter.", 404);
+  } else {
+    refuse("Codes have 8 letters and numbers. Recovery codes have 20.");
+  }
+  return letIn(db, request, found.id);
+}
+
+/** Moves one person's friends and blocks to another list of the same person. */
+async function merge(db, from, to) {
+  if (!to || from === to) return;
+  const other = "CASE WHEN a = ?1 THEN b ELSE a END";
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO links (a, b, asker, ok)
+         SELECT MIN(?2, ${other}), MAX(?2, ${other}), CASE WHEN asker = ?1 THEN ?2 ELSE asker END, ok
+         FROM links WHERE (a = ?1 OR b = ?1) AND ${other} <> ?2
+         ON CONFLICT (a, b) DO UPDATE SET ok = MAX(ok, excluded.ok)`,
+      )
+      .bind(from, to),
+    db.prepare("INSERT OR IGNORE INTO blocks SELECT ?2, whom FROM blocks WHERE who = ?1 AND whom <> ?2").bind(from, to),
+    db.prepare("INSERT OR IGNORE INTO blocks SELECT who, ?2 FROM blocks WHERE whom = ?1 AND who <> ?2").bind(from, to),
+    // A block on either list counts for both.
+    db
+      .prepare("DELETE FROM links WHERE (a = ?1 AND b IN (SELECT whom FROM blocks WHERE who = ?1)) OR (b = ?1 AND a IN (SELECT whom FROM blocks WHERE who = ?1))")
+      .bind(to),
+    ...gone(db, from),
+  ]);
+}
+
+/** Everything that has to go when a person does. */
+const gone = (db, id) => [
+  db.prepare("DELETE FROM links WHERE a = ?1 OR b = ?1").bind(id),
+  db.prepare("DELETE FROM blocks WHERE who = ?1 OR whom = ?1").bind(id),
+  db.prepare("UPDATE accounts SET person = NULL WHERE person = ?1").bind(id),
+  db.prepare("DELETE FROM people WHERE id = ?1").bind(id),
+];
+
+/** For keys that belong to an account. */
+const accountActions = {
+  /** Gives the settings, and saves new ones if nobody else did in the meantime. */
+  async settings(db, { account: a }, body) {
+    let saved = false;
+    if (body.data !== undefined) {
+      if (body.data === null || typeof body.data !== "object" || Array.isArray(body.data)) refuse("That didn't make sense.");
+      const text = JSON.stringify(body.data);
+      if (text.length > MAX_SETTINGS) refuse("Those settings are too big to sync.", 413);
+      if (!Number.isSafeInteger(body.version)) refuse("That didn't make sense.");
+      const done = await db.prepare("UPDATE accounts SET data = ?1, version = version + 1 WHERE id = ?2 AND version = ?3").bind(text, a.id, body.version).run();
+      saved = done.meta.changes > 0;
+    }
+    return { saved, ...settings(await account(db, a.id)) };
+  },
+
+  /** A code for one more PC. A new one replaces the last. */
+  async pair(db, { account: a }) {
+    const code = newCode();
+    await db.prepare("UPDATE accounts SET pair = ?1, pair_until = ?2 WHERE id = ?3").bind(await fingerprint(code), now() + PAIR_FOR, a.id).run();
+    return { code, seconds: PAIR_FOR };
+  },
+
+  async recovery(db, { account: a }) {
+    const code = newCode(20);
+    await db.prepare("UPDATE accounts SET recovery = ?1 WHERE id = ?2").bind(await fingerprint(code), a.id).run();
+    return { code };
+  },
+
+  async signout(db, { secret }) {
+    await db.prepare("DELETE FROM pcs WHERE secret = ?1").bind(secret).run();
+    return { left: true };
+  },
+
+  /** For a lost or sold PC. */
+  async others(db, { account: a, secret }) {
+    const done = await db.batch([
+      db.prepare("DELETE FROM pcs WHERE account = ?1 AND secret <> ?2").bind(a.id, secret),
+      db.prepare("UPDATE accounts SET pair = NULL WHERE id = ?1").bind(a.id),
+    ]);
+    return { count: done[0].meta.changes };
+  },
+
+  /** Deletes the account with everything in it, on every PC. */
+  async forget(db, { account: a }) {
+    await db.batch([
+      ...(a.person ? gone(db, a.person) : []),
+      db.prepare("DELETE FROM pcs WHERE account = ?1").bind(a.id),
+      db.prepare("DELETE FROM accounts WHERE id = ?1").bind(a.id),
+    ]);
+    return { left: true };
+  },
+};
 
 /** Everything the Friends tab shows. */
 async function view(db, me) {
@@ -208,11 +387,7 @@ const actions = {
   },
 
   async leave(db, me) {
-    await db.batch([
-      db.prepare("DELETE FROM links WHERE a = ?1 OR b = ?1").bind(me.id),
-      db.prepare("DELETE FROM blocks WHERE who = ?1 OR whom = ?1").bind(me.id),
-      db.prepare("DELETE FROM people WHERE id = ?1").bind(me.id),
-    ]);
+    await db.batch(gone(db, me.id));
     return { left: true };
   },
 };
@@ -222,7 +397,7 @@ async function handle(request, db) {
   if (request.method === "GET" && path === "") return reply({ ok: "GameDock's friends server is running." });
   if (request.method !== "POST") refuse("Not found.", 404);
   const text = await request.text();
-  if (text.length > 2000) refuse("That's too long.", 413);
+  if (text.length > (path === "settings" ? MAX_SETTINGS + 2000 : 2000)) refuse("That's too long.", 413);
   let body;
   try {
     body = JSON.parse(text || "{}");
@@ -236,11 +411,16 @@ async function handle(request, db) {
     ready = true;
   }
   if (path === "join") return reply(await join(db, request, body));
-  if (!Object.hasOwn(actions, path)) refuse("Not found.", 404);
-  const key = (request.headers.get("Authorization") || "").replace(/^Bearer /, "");
-  const me = key && (await db.prepare("SELECT * FROM people WHERE secret = ?1").bind(await fingerprint(key)).first());
-  if (!me) refuse("The friends server doesn't know this copy of GameDock.", 401);
-  return reply((await actions[path](db, me, body)) ?? (await view(db, me)));
+  if (path === "start") return reply(await start(db, request));
+  if (path === "use") return reply(await use(db, request, body));
+  const forAccount = Object.hasOwn(accountActions, path);
+  if (!forAccount && !Object.hasOwn(actions, path)) refuse("Not found.", 404);
+  const here = await whose(db, request);
+  if (forAccount ? !here.account : !here.me && !here.account) refuse("The friends server doesn't know this copy of GameDock.", 401);
+  if (forAccount) return reply(await accountActions[path](db, here, body));
+  // Signed in, but friends was never turned on or was turned off on another PC.
+  if (!here.me) refuse("Friends is off for this account.", 409);
+  return reply((await actions[path](db, here.me, body)) ?? (await view(db, here.me)));
 }
 
 export default {
