@@ -1,0 +1,10 @@
+{
+  "id": "theme-forest",
+  "name": "Forest theme",
+  "about": "Dark green with fresh green buttons.",
+  "author": "GameDock",
+  "theme": {
+    "background": "#13211B",
+    "accent": "#3FBF7F"
+  }
+}

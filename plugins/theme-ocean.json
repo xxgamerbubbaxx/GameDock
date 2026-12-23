@@ -1,0 +1,10 @@
+{
+  "id": "theme-ocean",
+  "name": "Ocean theme",
+  "about": "Deep blue with bright blue buttons.",
+  "author": "GameDock",
+  "theme": {
+    "background": "#101C2B",
+    "accent": "#3FA2F7"
+  }
+}

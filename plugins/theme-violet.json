@@ -1,0 +1,10 @@
+{
+  "id": "theme-violet",
+  "name": "Violet theme",
+  "about": "Dark purple with violet buttons.",
+  "author": "GameDock",
+  "theme": {
+    "background": "#1C1729",
+    "accent": "#A27BF5"
+  }
+}

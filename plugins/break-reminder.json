@@ -1,0 +1,6 @@
+{
+  "id": "break-reminder",
+  "name": "Break reminder",
+  "about": "Makes a sound and flashes GameDock when you've been playing for a long time.",
+  "author": "GameDock"
+}

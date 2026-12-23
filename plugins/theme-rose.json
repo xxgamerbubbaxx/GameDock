@@ -1,0 +1,10 @@
+{
+  "id": "theme-rose",
+  "name": "Rose theme",
+  "about": "Warm dark red with pink buttons.",
+  "author": "GameDock",
+  "theme": {
+    "background": "#24171D",
+    "accent": "#F2709C"
+  }
+}

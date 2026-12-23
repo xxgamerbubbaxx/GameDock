@@ -1,0 +1,10 @@
+{
+  "id": "theme-black",
+  "name": "Black theme",
+  "about": "Pure black, easy on OLED screens.",
+  "author": "GameDock",
+  "theme": {
+    "background": "#000000",
+    "accent": "#F4814E"
+  }
+}
