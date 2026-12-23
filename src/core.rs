@@ -21,6 +21,8 @@ pub struct Game {
     pub last_played: u64,
     pub minutes: u64,
     pub cover: Option<PathBuf>,
+    /// Wide picture with the game's name on it.
+    pub header: Option<PathBuf>,
     pub hero: Option<PathBuf>,
     pub logo: Option<PathBuf>,
     pub icon: Option<PathBuf>,
@@ -58,6 +60,8 @@ pub struct State {
     pub played: HashMap<String, u64>,
     pub manual: Vec<ManualGame>,
     pub mods: Vec<InstalledMod>,
+    /// Proves to the friends server that this is the same person. None while friends is off.
+    pub friends_key: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -78,6 +82,9 @@ pub struct InstalledMod {
     /// Folders that did not exist before this mod, outermost first.
     #[serde(default)]
     pub new_dirs: Vec<PathBuf>,
+    /// Which Modrinth project this is, so it isn't installed twice.
+    #[serde(default)]
+    pub project: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -233,6 +240,15 @@ pub fn hours_text(minutes: u64) -> String {
         0 => String::new(),
         1..=59 => format!("{minutes} min played"),
         _ => format!("{} h played", minutes / 60),
+    }
+}
+
+/// "14.2 hrs", for tight spots.
+pub fn short_hours(minutes: u64) -> String {
+    match minutes {
+        0..=59 => format!("{minutes} min"),
+        60..=5999 => format!("{:.1} hrs", minutes as f64 / 60.0),
+        _ => format!("{} hrs", minutes / 60),
     }
 }
 

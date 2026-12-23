@@ -10,7 +10,8 @@ use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const LATEST: &str = "https://api.github.com/repos/xxgamerbubbaxx/GameDock/releases/latest";
+/// The whole list, because a new version is offered here a day before it becomes the main download.
+const RELEASES: &str = "https://api.github.com/repos/xxgamerbubbaxx/GameDock/releases?per_page=10";
 const DOWNLOADS: &str = "https://github.com/xxgamerbubbaxx/GameDock/releases/download/";
 const ZIP: &str = "GameDock-windows.zip";
 const PROGRAM: &str = "GameDock.exe";
@@ -35,7 +36,7 @@ pub fn current() -> String {
 /// The newer version on GitHub, or None when this one is up to date.
 pub fn check(net: &ureq::Agent) -> Result<Option<Update>, String> {
     let text = net
-        .get(LATEST)
+        .get(RELEASES)
         .header("Accept", "application/vnd.github+json")
         .call()
         .and_then(|mut r| r.body_mut().read_to_string())
@@ -44,8 +45,13 @@ pub fn check(net: &ureq::Agent) -> Result<Option<Update>, String> {
             ureq::Error::StatusCode(c) => format!("Couldn't check for updates (error {c})."),
             _ => "Couldn't check for updates. Check your internet connection.".to_string(),
         })?;
-    let release = serde_json::from_str(&text).map_err(|_| "GitHub sent an answer I couldn't read.".to_string())?;
-    Ok(newer(&release, &current()))
+    let list: Vec<Value> = serde_json::from_str(&text).map_err(|_| "GitHub sent an answer I couldn't read.".to_string())?;
+    Ok(newest(&list, &current()))
+}
+
+fn newest(releases: &[Value], now: &str) -> Option<Update> {
+    let ready = releases.iter().filter(|r| r["draft"] != true);
+    ready.filter_map(|r| newer(r, now)).max_by_key(|u| numbers(&u.version))
 }
 
 fn newer(release: &Value, now: &str) -> Option<Update> {
@@ -179,6 +185,20 @@ mod tests {
         for (tag, now) in [("v0.2.0", "0.2.0"), ("v0.1.0", "0.2.0"), ("nightly", "0.2.0"), ("v1.0", "0.2.0"), ("v1.0.0-beta", "0.2.0")] {
             assert_eq!(offer(tag, now), None, "{tag} over {now}");
         }
+    }
+
+    #[test]
+    fn early_versions_reach_the_app_and_drafts_do_not() {
+        let digest = json!(format!("sha256:{}", "a".repeat(64)));
+        let with = |tag: &str, extra: &str| {
+            let mut r = release(tag, &good_url(), digest.clone());
+            r[extra] = true.into();
+            r
+        };
+        let list = [with("v0.4.0", "prerelease"), with("v0.10.0", "prerelease"), with("v0.3.0", "x"), with("v9.0.0", "draft")];
+        assert_eq!(newest(&list, "0.3.0").unwrap().version, "0.10.0");
+        assert_eq!(newest(&list, "0.10.0"), None);
+        assert_eq!(newest(&[], "0.3.0"), None);
     }
 
     #[test]

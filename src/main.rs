@@ -3,11 +3,16 @@
 mod app;
 mod catalog;
 mod core;
+mod friends;
+mod graphics;
 mod installer;
 mod look;
+mod news;
 mod pictures;
 mod scanner;
+mod system;
 mod updater;
+mod web;
 
 use eframe::egui;
 use std::os::windows::fs::OpenOptionsExt;
@@ -27,6 +32,7 @@ fn main() {
         Err(e) => return complain(&format!("GameDock can't read its saved settings: {e}")),
     };
     installer::clear_staging(&data);
+    let _ = std::fs::remove_dir_all(web::downloads(&data));
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

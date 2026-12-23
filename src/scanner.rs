@@ -47,7 +47,7 @@ pub fn scan(state: &State) -> Vec<Game> {
         }
         if g.cover.is_none() && g.store != "Steam" {
             if let Some(twin) = art.get(&normalize(&g.name)) {
-                (g.cover, g.hero, g.logo) = (twin.cover.clone(), twin.hero.clone(), twin.logo.clone());
+                (g.cover, g.header, g.hero, g.logo) = (twin.cover.clone(), twin.header.clone(), twin.hero.clone(), twin.logo.clone());
             }
         }
     }
@@ -111,6 +111,7 @@ fn steam() -> Vec<Game> {
                 last_played: v.num(&["AppState", "LastPlayed"]),
                 minutes: minutes.get(id).copied().unwrap_or(0),
                 cover: find(&["library_600x900.jpg", "library_capsule.jpg"]),
+                header: find(&["library_header.jpg", "header.jpg"]),
                 hero: find(&["library_hero.jpg"]),
                 logo: find(&["logo.png"]),
                 ..Default::default()

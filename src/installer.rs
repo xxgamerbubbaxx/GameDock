@@ -37,19 +37,28 @@ pub struct Plan {
     pub replaces: Vec<PathBuf>,
     pub programs: Vec<PathBuf>,
     pub skipped: usize,
-    _staging: Option<Staging>,
+    pub project: String,
+    /// The download, when GameDock fetched it itself. Deleted together with the plan.
+    pub _download: Option<Staging>,
+    pub _staging: Option<Staging>,
 }
 
 /// A temporary folder that disappears with the plan.
 #[derive(Debug)]
-struct Staging(PathBuf);
+pub struct Staging(pub PathBuf);
+impl Plan {
+    /// Nothing here needs a second look, so one click is enough.
+    pub fn is_plain(&self) -> bool {
+        matches!(self.origin, Origin::Trusted(_)) && self.scan == Scan::Clean && self.programs.is_empty()
+    }
+}
 impl Drop for Staging {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
 
-fn unique() -> String {
+pub fn unique() -> String {
     static N: AtomicU64 = AtomicU64::new(0);
     format!("{}-{}-{}", now(), std::process::id(), N.fetch_add(1, Ordering::Relaxed))
 }
@@ -60,8 +69,9 @@ pub fn clear_staging(data: &Path) {
 
 // ---------------------------------------------------------------- step 1: look, don't touch
 
-pub fn prepare(data: &Path, file: &Path, target: &Target) -> Result<Plan, String> {
-    let origin = origin_of(file);
+/// `site` is the trusted site GameDock itself fetched the file from, if it did.
+pub fn prepare(data: &Path, file: &Path, target: &Target, site: Option<&'static str>) -> Result<Plan, String> {
+    let origin = site.map_or_else(|| origin_of(file), Origin::Trusted);
     if let Origin::Untrusted(host) = &origin {
         return Err(format!("This file was downloaded from {host}, which isn't on the trusted list. Get the mod from one of the trusted sites instead."));
     }
@@ -109,7 +119,7 @@ fn finish(name: String, origin: Origin, scan: Scan, root: PathBuf, files: Vec<(P
     let rels = || files.iter().map(|(_, rel)| rel);
     let replaces = rels().filter(|r| root.join(r).exists()).cloned().collect();
     let programs = rels().filter(|r| ["exe", "bat", "cmd", "ps1", "vbs", "js", "msi", "scr", "com", "lnk"].contains(&extension(r).as_str())).cloned().collect();
-    Plan { name, origin, scan, root, files, replaces, programs, skipped, _staging: staging }
+    Plan { name, origin, scan, root, files, replaces, programs, skipped, project: String::new(), _download: None, _staging: staging }
 }
 
 /// Works out where files from an archive belong in the game folder.
@@ -324,6 +334,7 @@ pub fn install(data: &Path, state: &Mutex<State>, game_id: &str, plan: &Plan) ->
         source: match plan.origin { Origin::Trusted(s) => s.into(), _ => "Unknown source".into() },
         root: plan.root.clone(),
         installed_at: now(),
+        project: plan.project.clone(),
         ..Default::default()
     };
     for (src, rel) in &plan.files {
@@ -532,7 +543,7 @@ mod tests {
             Target::DropIn { dir: self.dir.join("home\\mods"), needs: self.dir.join("home"), ext: &[], marker: Some("modDesc.xml"), strict_names: true }
         }
         fn put(&self, file: &Path, target: &Target) -> Result<String, String> {
-            let plan = prepare(&self.data(), file, target)?;
+            let plan = prepare(&self.data(), file, target, None)?;
             install(&self.data(), &self.state, "g", &plan)
         }
         fn id(&self, i: usize) -> String { self.state.lock().unwrap().mods[i].id.clone() }
@@ -550,7 +561,7 @@ mod tests {
         let lab = Lab::new("round");
         let before = lab.snapshot();
         let z = lab.zip("Cool Mod-12-1-0-1732314696.zip", &[("Wrap/archive/pc/base.txt", "modded"), ("Wrap/r6/scripts/a.reds", "x"), ("Wrap/readme.txt", "hi")]);
-        let plan = prepare(&lab.data(), &z, &lab.cyberpunk()).unwrap();
+        let plan = prepare(&lab.data(), &z, &lab.cyberpunk(), None).unwrap();
         assert_eq!((plan.name.as_str(), plan.replaces.len(), plan.skipped), ("Cool Mod", 1, 1));
         install(&lab.data(), &lab.state, "g", &plan).unwrap();
         assert_eq!(fs::read_to_string(lab.dir.join("game\\archive\\pc\\base.txt")).unwrap(), "modded");
@@ -637,7 +648,7 @@ mod tests {
         fs::write(&zone, "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://free-mods.example/m.zip\r\n").unwrap();
         assert!(lab.put(&z, &lab.cyberpunk()).unwrap_err().contains("free-mods.example"));
         fs::write(&zone, "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://cf-files.nexusmods.com/m.zip\r\n").unwrap();
-        assert_eq!(prepare(&lab.data(), &z, &lab.cyberpunk()).unwrap().origin, Origin::Trusted("Nexus Mods"));
+        assert_eq!(prepare(&lab.data(), &z, &lab.cyberpunk(), None).unwrap().origin, Origin::Trusted("Nexus Mods"));
     }
 
     #[test]
@@ -688,6 +699,29 @@ mod tests {
         let lab = Lab::new("half");
         let z = lab.zip("m.zip", &[("car.archive", "x"), ("Extras/more.archive", "y")]);
         assert!(lab.put(&z, &lab.cyberpunk()).is_err());
+    }
+
+    #[test]
+    fn one_click_stops_for_anything_unusual() {
+        let lab = Lab::new("plain");
+        let z = lab.zip("m.zip", &[("r6/a.reds", "x")]);
+        let mut plan = prepare(&lab.data(), &z, &lab.cyberpunk(), Some("Nexus Mods")).unwrap();
+        plan.scan = Scan::Clean;
+        assert!(plan.is_plain());
+        plan.scan = Scan::Skipped("x".into());
+        assert!(!plan.is_plain());
+        let mut plan = prepare(&lab.data(), &z, &lab.cyberpunk(), None).unwrap();
+        plan.scan = Scan::Clean;
+        assert!(!plan.is_plain(), "unknown origin");
+        let z = lab.zip("p.zip", &[("r6/setup.exe", "x")]);
+        let mut plan = prepare(&lab.data(), &z, &lab.cyberpunk(), Some("Nexus Mods")).unwrap();
+        plan.scan = Scan::Clean;
+        assert!(!plan.is_plain(), "contains a program");
+        let dir = lab.dir.join("dl");
+        fs::create_dir_all(&dir).unwrap();
+        plan._download = Some(Staging(dir.clone()));
+        drop(plan);
+        assert!(!dir.exists(), "the download goes with the plan");
     }
 
     #[test]

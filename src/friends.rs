@@ -1,0 +1,326 @@
+//! Talks to GameDock's friends server (server/worker.js) from its own thread.
+//!
+//! Nothing is sent until someone turns friends on. After that the app checks in about once a
+//! minute, and friends see a name, whether the person is online, and the game being played.
+
+use crate::core::*;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::time::{Duration, Instant};
+
+/// Where the friends server lives. Empty until it is put online.
+const SERVER: &str = "";
+const CHECK_IN: Duration = Duration::from_secs(60);
+const LOOK: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Person {
+    pub id: u64,
+    pub name: String,
+    pub online: bool,
+    pub playing: String,
+}
+
+/// Everything the Friends tab shows.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Circle {
+    pub name: String,
+    pub code: String,
+    pub hidden: bool,
+    pub friends: Vec<Person>,
+    pub requests: Vec<Person>,
+    pub sent: Vec<Person>,
+    pub blocked: Vec<Person>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Ask {
+    Join(String),
+    /// One server action and what to say when it worked.
+    Do { path: &'static str, body: Value, said: String },
+    Leave,
+    /// Games whose names may be shared while they run.
+    Games(Vec<Playable>),
+    /// Refresh now instead of at the next turn.
+    CheckIn,
+    Forget,
+}
+
+pub enum Report {
+    Joined { key: String, circle: Circle },
+    Fresh { circle: Circle, said: Option<String> },
+    Left,
+    /// The server has no record of this copy's key.
+    Unknown,
+    Failed { text: String, asked: bool },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Playable {
+    name: String,
+    steam_id: Option<String>,
+    exe: Option<String>,
+    dir: Option<String>,
+}
+
+pub fn server() -> String {
+    #[cfg(any(test, feature = "shots"))]
+    if let Ok(s) = std::env::var("GAMEDOCK_SERVER") {
+        return s;
+    }
+    SERVER.to_string()
+}
+
+/// "ABCD2345" reads better as "ABCD-2345".
+pub fn code_text(code: &str) -> String {
+    match code.split_at_checked(4) {
+        Some((a, b)) => format!("{a}-{b}"),
+        None => code.into(),
+    }
+}
+
+pub fn start(key: Option<String>, report: impl Fn(Report) + Send + 'static) -> Sender<Ask> {
+    let (send, asks) = channel();
+    std::thread::spawn(move || {
+        let mut me = Client { net: crate::catalog::agent_with(Duration::from_secs(20)), server: server(), key };
+        let mut games: Vec<Playable> = vec![];
+        let mut told = String::new();
+        let mut hidden = true; // until the server says otherwise, don't mention any game
+        let mut last: Option<Instant> = None;
+        loop {
+            let ask = if me.key.is_none() {
+                match asks.recv() {
+                    Ok(a) => Some(a),
+                    Err(_) => return,
+                }
+            } else {
+                let wait = if last.is_none() { Duration::ZERO } else { LOOK };
+                match asks.recv_timeout(wait) {
+                    Ok(a) => Some(a),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            };
+            let mut asked = true;
+            let result = match ask {
+                Some(Ask::Games(g)) => {
+                    games = g;
+                    continue;
+                }
+                Some(Ask::Forget) => {
+                    me.key = None;
+                    continue;
+                }
+                Some(Ask::Join(name)) => me.join(&name),
+                Some(Ask::Leave) => me.call("leave", &json!({})).map(|_| {
+                    me.key = None;
+                    Report::Left
+                }),
+                Some(Ask::Do { path, body, said }) => me.circle(path, &body, Some(said)),
+                other => {
+                    let playing = if hidden { String::new() } else { playing_now(&games).unwrap_or_default() };
+                    asked = false;
+                    if other.is_none() && playing == told && last.is_some_and(|t| t.elapsed() < CHECK_IN) {
+                        continue;
+                    }
+                    last = Some(Instant::now());
+                    let r = me.circle("sync", &json!({ "playing": playing }), None);
+                    told = playing;
+                    r
+                }
+            };
+            report(match result {
+                Ok(r) => {
+                    if let Report::Joined { circle, .. } | Report::Fresh { circle, .. } = &r {
+                        hidden = circle.hidden;
+                    }
+                    r
+                }
+                Err(Trouble::Unknown) => {
+                    me.key = None;
+                    Report::Unknown
+                }
+                Err(Trouble::Said(text)) => Report::Failed { text, asked },
+            });
+        }
+    });
+    send
+}
+
+enum Trouble {
+    Unknown,
+    Said(String),
+}
+
+struct Client {
+    net: ureq::Agent,
+    server: String,
+    key: Option<String>,
+}
+
+impl Client {
+    fn call(&self, path: &str, body: &Value) -> Result<Value, Trouble> {
+        let said = |t: &str| Trouble::Said(t.to_string());
+        if self.server.is_empty() {
+            return Err(said("Friends isn't switched on yet. It's coming in an update."));
+        }
+        let mut ask = self.net.post(format!("{}/{path}", self.server)).header("Content-Type", "application/json");
+        if let Some(k) = &self.key {
+            ask = ask.header("Authorization", format!("Bearer {k}"));
+        }
+        // Local test servers have no certificate. The real address is always https.
+        let local = cfg!(any(test, feature = "shots")) && self.server.starts_with("http://127.0.0.1:");
+        let mut answer = ask
+            .config()
+            .http_status_as_error(false)
+            .https_only(!local)
+            .build()
+            .send(body.to_string())
+            .map_err(|_| said("Can't reach the friends server. Check your internet connection."))?;
+        let status = answer.status().as_u16();
+        let text = answer.body_mut().read_to_string().unwrap_or_default();
+        let value: Value = serde_json::from_str(&text).unwrap_or_default();
+        match (status, value["error"].as_str()) {
+            (200, None) if value.is_object() => Ok(value),
+            (401, Some(_)) => Err(Trouble::Unknown),
+            (_, Some(e)) => Err(said(e)),
+            _ => Err(said("The friends server isn't working right now. Try again later.")),
+        }
+    }
+
+    fn circle(&self, path: &str, body: &Value, said: Option<String>) -> Result<Report, Trouble> {
+        let mut circle = read(self.call(path, body)?)?;
+        circle.friends.sort_by_key(|p| (!p.online, p.playing.is_empty(), p.name.to_lowercase()));
+        Ok(Report::Fresh { circle, said })
+    }
+
+    fn join(&mut self, name: &str) -> Result<Report, Trouble> {
+        self.key = None;
+        let v = self.call("join", &json!({ "name": name }))?;
+        let key = v["key"].as_str().filter(|k| k.len() == 64).map(str::to_string);
+        let key = key.ok_or(Trouble::Said("The friends server sent an answer I couldn't read.".into()))?;
+        let circle = read(v)?;
+        self.key = Some(key.clone());
+        Ok(Report::Joined { key, circle })
+    }
+}
+
+fn read(v: Value) -> Result<Circle, Trouble> {
+    serde_json::from_value(v).map_err(|_| Trouble::Said("The friends server sent an answer I couldn't read.".into()))
+}
+
+// ---------------------------------------------------------------- what is being played
+
+/// Games hidden in the library are never mentioned to friends.
+pub fn playables(games: &[Game], hidden: &[String]) -> Vec<Playable> {
+    let low = |p: &Path| p.to_string_lossy().to_lowercase();
+    let list = games.iter().filter(|g| !hidden.contains(&g.id)).map(|g| {
+        let exe = Some(PathBuf::from(&g.launch)).filter(|p| p.is_absolute() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")));
+        // A game added by hand may sit in a folder full of other programs, so only its own file counts.
+        let dir = g.dir.as_ref().filter(|d| g.steam_id.is_none() && !g.id.starts_with("manual:") && d.components().count() > 3);
+        Playable { name: g.name.clone(), steam_id: g.steam_id.clone(), exe: exe.map(|p| low(&p)), dir: dir.map(|d| low(d) + "\\") }
+    });
+    list.collect()
+}
+
+fn playing_now(games: &[Playable]) -> Option<String> {
+    // Steam keeps the running game's number in the registry.
+    let steam = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Valve\Steam")
+        .and_then(|k| k.get_value::<u32, _>("RunningAppID"))
+        .unwrap_or(0);
+    if steam != 0 {
+        let id = steam.to_string();
+        // A game that isn't on the list may be a hidden one, so say nothing about it.
+        return games.iter().find(|g| g.steam_id.as_ref() == Some(&id)).map(|g| g.name.clone());
+    }
+    if games.iter().all(|g| g.exe.is_none() && g.dir.is_none()) {
+        return None;
+    }
+    let running = programs();
+    pick(games, &running)
+}
+
+pub fn is_running(g: &Game) -> bool {
+    playing_now(&playables(std::slice::from_ref(g), &[])).is_some()
+}
+
+fn pick(games: &[Playable], running: &[String]) -> Option<String> {
+    let exact = games.iter().find(|g| g.exe.as_ref().is_some_and(|e| running.contains(e)));
+    let inside = || games.iter().find(|g| g.dir.as_ref().is_some_and(|d| running.iter().any(|r| r.starts_with(d.as_str()))));
+    exact.or_else(inside).map(|g| g.name.clone())
+}
+
+/// Paths of the programs running now, the same list Task Manager shows.
+fn programs() -> Vec<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    let mut out = Vec::new();
+    unsafe {
+        let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if list == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(list, &mut entry);
+        while more != 0 {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
+            if !process.is_null() {
+                let mut path = [0u16; 1024];
+                let mut len = path.len() as u32;
+                if QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len) != 0 {
+                    out.push(String::from_utf16_lossy(&path[..len as usize]).to_lowercase());
+                }
+                CloseHandle(process);
+            }
+            more = Process32NextW(list, &mut entry);
+        }
+        CloseHandle(list);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn game(id: &str, name: &str, dir: &str, launch: &str) -> Game {
+        Game { id: id.into(), name: name.into(), dir: Some(dir.into()), launch: launch.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn running_games_are_recognised() {
+        let games = [
+            game("epic:1", "Epic Game", r"D:\Epic\Games\One", "com.epicgames.launcher://x"),
+            game("manual:x", "Mine", r"C:\Users\Me\Desktop", r"C:\Users\Me\Desktop\Mine.exe"),
+            game("epic:2", "Secret", r"D:\Epic\Games\Two", "x"),
+            game("epic:3", "Whole drive", r"D:\", "x"),
+        ];
+        let list = playables(&games, &["epic:2".into()]);
+        let on = |p: &str| pick(&list, &[p.to_lowercase()]);
+        assert_eq!(on(r"D:\Epic\Games\One\Bin\Game.exe").as_deref(), Some("Epic Game"));
+        assert_eq!(on(r"C:\Users\Me\Desktop\Mine.exe").as_deref(), Some("Mine"));
+        assert_eq!(on(r"C:\Users\Me\Desktop\Other.exe"), None);
+        assert_eq!(on(r"D:\Epic\Games\One More\Game.exe"), None);
+        assert_eq!(on(r"D:\Epic\Games\Two\Secret.exe"), None, "hidden games stay private");
+    }
+
+    #[test]
+    fn this_test_shows_up_as_running() {
+        let me = std::env::current_exe().unwrap().to_string_lossy().to_lowercase();
+        assert!(programs().contains(&me));
+    }
+
+    #[test]
+    fn codes_are_easy_to_read() {
+        assert_eq!(code_text("ABCD2345"), "ABCD-2345");
+        assert_eq!(code_text(""), "");
+        assert_eq!(code_text("é"), "é");
+    }
+}

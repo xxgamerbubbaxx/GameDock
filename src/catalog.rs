@@ -52,6 +52,22 @@ pub fn site_for(url: &str) -> Option<&'static Site> {
     SITES.iter().find(|s| s.domains.iter().any(|d| host == *d || host.ends_with(&format!(".{d}"))))
 }
 
+/// News sites open for reading only. Nothing can be downloaded from them.
+const NEWS_SITES: [(&str, &str); 7] = [
+    ("Insider Gaming", "insider-gaming.com"), ("VGC", "videogameschronicle.com"), ("Eurogamer", "eurogamer.net"), ("PC Gamer", "pcgamer.com"),
+    ("GameSpot", "gamespot.com"), ("Dexerto", "dexerto.com"), ("Gematsu", "gematsu.com"),
+];
+
+/// The name of a site that may be shown inside GameDock: a trusted mod site or a news site.
+pub fn page_name(url: &str) -> Option<&'static str> {
+    let host = host_of(url)?;
+    if host == "store.steampowered.com" {
+        return Some("Steam");
+    }
+    let news = NEWS_SITES.iter().find(|(_, d)| host == *d || host.ends_with(&format!(".{d}"))).map(|n| n.0);
+    news.or_else(|| site_for(url).map(|s| s.name))
+}
+
 /// Host of a plain https link. Anything unusual is refused rather than guessed at.
 pub fn host_of(url: &str) -> Option<String> {
     let rest = url.trim().strip_prefix("https://")?;
@@ -277,7 +293,7 @@ fn graphql(net: &ureq::Agent, query: &str, variables: Value) -> Result<Value, St
     }
 }
 
-fn offline(site: &str, e: &ureq::Error) -> String {
+pub fn offline(site: &str, e: &ureq::Error) -> String {
     match e {
         ureq::Error::StatusCode(429) => format!("{site} is getting too many requests. Wait a minute and try again."),
         ureq::Error::StatusCode(c) => format!("{site} isn't working right now (error {c}). Try again later."),
@@ -399,6 +415,134 @@ fn tidy(s: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+// ---------------------------------------------------------------- one-click Minecraft mods
+
+/// The mod loader and Minecraft version someone plays with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Loader {
+    pub name: &'static str,
+    pub version: String,
+}
+
+/// Reads the Minecraft launcher's own files to find the modded setup that was used last.
+pub fn minecraft_loader(home: &Path) -> Option<Loader> {
+    let read = |p: PathBuf| std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let mut setups: Vec<(String, String)> = Vec::new();
+    for file in ["launcher_profiles.json", "launcher_profiles_microsoft_store.json"] {
+        let Some(j) = read(home.join(file)) else { continue };
+        for p in j["profiles"].as_object().into_iter().flat_map(|m| m.values()) {
+            if let Some(id) = p["lastVersionId"].as_str() {
+                setups.push((p["lastUsed"].as_str().unwrap_or("").into(), id.into()));
+            }
+        }
+    }
+    setups.sort();
+    setups.iter().rev().find_map(|(_, id)| {
+        // NeoForge's name contains Forge's, so it has to be looked for first.
+        let name = ["neoforge", "fabric", "quilt", "forge"].into_iter().find(|n| id.to_lowercase().contains(n))?;
+        let version = read(home.join("versions").join(id).join(format!("{id}.json")))?["inheritsFrom"].as_str()?.to_string();
+        Some(Loader { name, version })
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Download {
+    pub project: String,
+    pub name: String,
+    url: String,
+    sha512: String,
+}
+
+/// The newest fitting version of a mod, followed by everything it can't run without.
+pub fn modrinth_files(net: &ureq::Agent, slug: &str, loader: &Loader, have: &[String]) -> Result<Vec<Download>, String> {
+    let get = |url: String| -> Result<Value, String> {
+        let text = net.get(url).call().and_then(|mut r| r.body_mut().read_to_string()).map_err(|e| offline("Modrinth", &e))?;
+        serde_json::from_str(&text).map_err(|_| "Modrinth sent an answer I couldn't read.".to_string())
+    };
+    let plain = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.!@$()`+,\"".contains(&b));
+    let loaders = if loader.name == "quilt" { "%22quilt%22,%22fabric%22".to_string() } else { format!("%22{}%22", loader.name) };
+    let mut out: Vec<Download> = Vec::new();
+    let mut todo = vec![(slug.to_string(), None::<String>)];
+    while let Some((project, exact)) = todo.pop() {
+        if out.len() > 25 {
+            return Err("This mod needs too many other mods for one-click install.".into());
+        }
+        if !plain(&project) || out.iter().any(|d| d.project == project) || (!out.is_empty() && have.contains(&project)) {
+            continue;
+        }
+        let version = match exact.filter(|v| plain(v)) {
+            Some(v) => get(format!("https://api.modrinth.com/v2/version/{v}"))?,
+            None => {
+                let game = loader.version.replace(' ', "%20");
+                let url = format!("https://api.modrinth.com/v2/project/{project}/version?loaders=%5B{loaders}%5D&game_versions=%5B%22{game}%22%5D&include_changelog=false");
+                best_version(&get(url)?).ok_or_else(|| match out.first() {
+                    None => format!("There's no version of this mod for Minecraft {} with {}.", loader.version, loader_label(loader.name)),
+                    Some(first) => format!("{} needs another mod that isn't out for Minecraft {} yet.", first.name, loader.version),
+                })?
+            }
+        };
+        let file = main_file(&version).ok_or("Modrinth has no file GameDock can install for this mod.")?;
+        // Modrinth's own number for the project. The link uses a readable name instead.
+        let id = version["project_id"].as_str().unwrap_or(&project).to_string();
+        if out.iter().any(|d| d.project == id) || (!out.is_empty() && have.contains(&id)) {
+            continue;
+        }
+        if have.contains(&id) {
+            return Err("That mod is already installed. To update it, remove it first.".into());
+        }
+        out.push(Download { project: id, ..file });
+        for d in version["dependencies"].as_array().into_iter().flatten().filter(|d| d["dependency_type"] == "required") {
+            if let Some(p) = d["project_id"].as_str() {
+                todo.push((p.into(), d["version_id"].as_str().map(str::to_string)));
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn loader_label(name: &str) -> &'static str {
+    match name {
+        "neoforge" => "NeoForge",
+        "fabric" => "Fabric",
+        "quilt" => "Quilt",
+        _ => "Forge",
+    }
+}
+
+/// Modrinth lists the newest first. Finished versions beat test versions.
+fn best_version(list: &Value) -> Option<Value> {
+    let list = list.as_array()?;
+    list.iter().find(|v| v["version_type"] == "release").or(list.first()).cloned()
+}
+
+fn main_file(version: &Value) -> Option<Download> {
+    let files = version["files"].as_array()?;
+    let f = files.iter().find(|f| f["primary"] == true).or(files.first())?;
+    let name = f["filename"].as_str().filter(|n| {
+        n.to_lowercase().ends_with(".jar") && !n.contains(['/', '\\', ':']) && !n.starts_with('.')
+    })?;
+    let url = f["url"].as_str().filter(|u| host_of(u).as_deref() == Some("cdn.modrinth.com"))?;
+    let sha512 = f["hashes"]["sha512"].as_str().filter(|h| h.len() == 128)?;
+    Some(Download { project: String::new(), name: name.into(), url: url.into(), sha512: sha512.to_lowercase() })
+}
+
+/// Downloads into `dir` and checks the file against Modrinth's fingerprint.
+pub fn fetch(net: &ureq::Agent, d: &Download, dir: &Path) -> Result<PathBuf, String> {
+    use sha2::Digest;
+    let bytes = net
+        .get(&d.url)
+        .call()
+        .and_then(|mut r| r.body_mut().with_config().limit(500_000_000).read_to_vec())
+        .map_err(|e| offline("Modrinth", &e))?;
+    let hash: String = sha2::Sha512::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if hash != d.sha512 {
+        return Err(format!("{} was damaged on the way, so I didn't install it. Try again.", d.name));
+    }
+    let file = dir.join(&d.name);
+    std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&file, bytes)).map_err(|e| format!("Couldn't save the download: {e}"))?;
+    Ok(file)
+}
+
 // ---------------------------------------------------------------- where a download came from
 
 #[derive(Clone, Debug, PartialEq)]
@@ -442,8 +586,16 @@ mod tests {
             "http://www.nexusmods.com/x", "https://nexusmods.com.evil.io/", "https://notnexusmods.com/", "https://evil.io/nexusmods.com",
             "https://nexusmods.com@evil.io/", "https://evil.io\\.nexusmods.com/", "https://evil.io#.nexusmods.com", "", "https://",
         ] {
-            assert!(site_for(bad).is_none(), "{bad}");
+            assert!(site_for(bad).is_none() && page_name(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn news_sites_are_for_reading_only() {
+        let url = "https://www.eurogamer.net/a";
+        assert_eq!(page_name(url), Some("Eurogamer"));
+        assert!(site_for(url).is_none(), "nothing may be downloaded from there");
+        assert!(page_name("https://eurogamer.net.evil.io/").is_none());
     }
 
     #[test]
@@ -464,6 +616,54 @@ mod tests {
             assert!(profile(&game(n, "1")).blocked.is_none(), "{n}");
         }
         assert!(profile(&game("American Truck Simulator", "270880")).links.iter().any(|l| l.1.contains("270880")));
+    }
+
+    #[test]
+    fn minecraft_setups_are_found() {
+        let home = std::env::temp_dir().join(format!("gamedock-mc-{}", std::process::id()));
+        let put = |id: &str, from: &str| {
+            std::fs::create_dir_all(home.join("versions").join(id)).unwrap();
+            std::fs::write(home.join("versions").join(id).join(format!("{id}.json")), json!({ "inheritsFrom": from }).to_string()).unwrap();
+        };
+        put("neoforge-21.1.90", "1.21.1");
+        put("1.20.1-forge-47.3.0", "1.20.1");
+        assert_eq!(minecraft_loader(&home), None);
+        let profiles = json!({ "profiles": {
+            "a": { "lastUsed": "2026-01-01T00:00:00Z", "lastVersionId": "1.20.1-forge-47.3.0" },
+            "b": { "lastUsed": "2026-05-01T00:00:00Z", "lastVersionId": "neoforge-21.1.90" },
+            "c": { "lastUsed": "2026-09-01T00:00:00Z", "lastVersionId": "latest-release" },
+            "d": { "lastUsed": "2026-10-01T00:00:00Z", "lastVersionId": "fabric-loader-deleted" },
+        } });
+        std::fs::write(home.join("launcher_profiles.json"), profiles.to_string()).unwrap();
+        assert_eq!(minecraft_loader(&home), Some(Loader { name: "neoforge", version: "1.21.1".into() }));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn odd_modrinth_files_are_refused() {
+        let v = |name: &str, url: &str| json!({ "files": [{ "filename": name, "url": url, "hashes": { "sha512": "a".repeat(128) } }] });
+        let cdn = "https://cdn.modrinth.com/data/x.jar";
+        assert!(main_file(&v("mod.jar", cdn)).is_some());
+        for (n, u) in [("..\\..\\mod.jar", cdn), ("a/mod.jar", cdn), ("mod.exe", cdn), ("mod.jar", "https://evil.example/x.jar"), ("mod.jar", "http://cdn.modrinth.com/x.jar"), ("mod.jar:x.jar", cdn)] {
+            assert!(main_file(&v(n, u)).is_none(), "{n} {u}");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn live_one_click_finds_what_a_mod_needs() {
+        let net = agent();
+        let loader = Loader { name: "fabric", version: "1.21.1".into() };
+        let files = modrinth_files(&net, "modmenu", &loader, &[]).unwrap();
+        println!("{files:?}");
+        assert!(files.len() >= 2 && files.iter().any(|f| f.name.starts_with("fabric-api")));
+        assert!(modrinth_files(&net, "modmenu", &loader, &[files[0].project.clone()]).unwrap_err().contains("already"));
+        assert!(modrinth_files(&net, "modmenu", &Loader { name: "fabric", version: "1.0".into() }, &[]).unwrap_err().contains("no version"));
+        let dir = std::env::temp_dir().join(format!("gamedock-fetch-{}", std::process::id()));
+        assert!(fetch(&net, &files[0], &dir).unwrap().is_file());
+        let wrong = Download { sha512: "0".repeat(128), ..files[0].clone() };
+        assert!(fetch(&net, &wrong, &dir).unwrap_err().contains("damaged"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
