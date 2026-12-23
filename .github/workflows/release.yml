@@ -56,6 +56,8 @@ jobs:
           cp target/release/gamedock.exe out/GameDock.exe
           # Updates replace GameDock.exe alone, so it must never need another file beside it.
           if grep -qai 'webview2loader\.dll' out/GameDock.exe; then echo "::error::GameDock.exe needs WebView2Loader.dll"; exit 1; fi
+          # The installer is the same program under another name (see src/setup.rs).
+          cp out/GameDock.exe GameDock-Setup.exe
           cp README.md out/
           (cd out && 7z a -tzip ../GameDock-windows.zip GameDock.exe README.md)
           # The upload's message becomes the "What's new" text in the app.
@@ -64,4 +66,4 @@ jobs:
           main=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name || true)
           early=--prerelease
           if [ -z "$main" ] || [ "$(printf '%s\n' v0.3.0 "$main" | sort -V | head -n 1)" != v0.3.0 ]; then early=--latest; fi
-          gh release create "$TAG" GameDock-windows.zip "$early" --target "$GITHUB_SHA" --title "GameDock ${TAG#v}" --notes-file notes.md
+          gh release create "$TAG" GameDock-Setup.exe GameDock-windows.zip "$early" --target "$GITHUB_SHA" --title "GameDock ${TAG#v}" --notes-file notes.md
