@@ -76,7 +76,7 @@ pub const SITES: [Site; 10] = [
         name: "mod.io",
         url: "https://mod.io/g",
         about: "Used by game makers for official mod support.",
-        domains: &["mod.io", "modcdn.io"],
+        domains: &["mod.io", "modcdn.io", "modapi.io"],
         ask_first: true,
     },
     Site {
@@ -103,6 +103,9 @@ const NEWS_SITES: [(&str, &str); 7] = [
 /// The name of a site that may be shown inside GameDock: a trusted mod site or a news site.
 pub fn page_name(url: &str) -> Option<&'static str> {
     let host = host_of(url)?;
+    if host == "github.com" && crate::freely::knows(url) {
+        return Some("GitHub");
+    }
     if host == "store.steampowered.com" {
         return Some("Steam");
     }
@@ -127,6 +130,8 @@ pub fn host_of(url: &str) -> Option<String> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Search {
     Nexus(&'static str),
+    /// Everything that needs no login. See freely.rs.
+    Free,
     /// Ask Nexus whether it has a section with exactly this game's name.
     NexusByName,
     Modrinth,
@@ -166,7 +171,8 @@ pub struct Profile {
     pub target: Option<Target>,
 }
 
-const WORKSHOP: [&str; 28] = [
+pub const WORKSHOP: [&str; 29] = [
+    "1643320",
     "431960", "270880", "227300", "4000", "550", "620", "107410", "108600", "211820", "221100", "236850", "244850", "250900",
     "255710", "281990", "289070", "294100", "311210", "322330", "362890", "394360", "440", "646570", "730", "1142710",
     "1158310", "1281930", "268500",
@@ -254,6 +260,14 @@ pub fn profile(g: &Game) -> Profile {
         p.target = Some(Target::DropIn {
             dir: home.join("mods"), needs: home, ext: &[], marker: Some("modDesc.xml"), strict_names: true,
         });
+    } else if key.starts_with("stalker2") {
+        p.search = Some(Search::Nexus("stalker2heartofchornobyl"));
+        p.links.push(("Mod DB".into(), "https://www.moddb.com/games/stalker-2/mods".into()));
+        p.links.push(("mod.io".into(), "https://mod.io/g/stalker2".into()));
+        p.note = Some("Big game updates can break older mods. If the game crashes, switch the newest mod off first.");
+        // The Xbox app puts everything one folder deeper.
+        let top = g.dir.iter().flat_map(|d| [d.clone(), d.join("Content")]).find(|d| d.join("Stalker2").is_dir());
+        p.target = top.map(|dir| Target::GameFolder { dir, roots: &["Stalker2"], loose: &["pak", "ucas", "utoc", "sig"], loose_dir: r"Stalker2\Content\Paks\~mods" });
     } else if g.store == "Minecraft" {
         p.search = Some(Search::Modrinth);
         p.links.push(("CurseForge".into(), "https://www.curseforge.com/minecraft/search?class=mc-mods".into()));
@@ -288,6 +302,8 @@ pub struct Mod {
     pub updated: String,
     pub image: Option<String>,
     pub url: String,
+    /// Set when GameDock can get it without its website.
+    pub grab: Option<crate::freely::Grab>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -296,6 +312,10 @@ pub struct Page {
     pub total: u64,
     /// Results consumed so far, including any that were skipped.
     pub next: u64,
+    /// Only for lists without a login, which don't count one by one.
+    pub more: bool,
+    /// Where the list is from, in words.
+    pub from: String,
 }
 
 pub const PAGE: u64 = 24;
@@ -315,11 +335,12 @@ pub fn agent_with(limit: Duration) -> ureq::Agent {
         .new_agent()
 }
 
-pub fn search(net: &ureq::Agent, how: Search, game: &str, words: &str, sort: Sort, offset: u64) -> Result<Page, String> {
+pub fn search(net: &ureq::Agent, how: Search, game: &Game, words: &str, sort: Sort, offset: u64) -> Result<Page, String> {
     match how {
+        Search::Free => crate::freely::search(net, game, words, sort, offset),
         Search::Modrinth => modrinth(net, words, sort, offset),
         Search::Nexus(section) => nexus(net, section, words, sort, offset),
-        Search::NexusByName => match nexus_section(net, game)? {
+        Search::NexusByName => match nexus_section(net, &game.name)? {
             Some(section) => nexus(net, &section, words, sort, offset),
             None => Ok(Page::default()),
         },
@@ -394,10 +415,11 @@ fn nexus(net: &ureq::Agent, section: &str, words: &str, sort: Sort, offset: u64)
                 updated: day(&n["updatedAt"]),
                 image: trusted_image(&n["thumbnailUrl"]),
                 url: format!("https://www.nexusmods.com/{domain}/mods/{}", n["modId"].as_u64()?),
+                grab: None,
             })
         })
         .collect();
-    Ok(Page { mods, total: data["mods"]["totalCount"].as_u64().unwrap_or(0), next: offset + nodes.len() as u64 })
+    Ok(Page { mods, total: data["mods"]["totalCount"].as_u64().unwrap_or(0), next: offset + nodes.len() as u64, ..Default::default() })
 }
 
 fn modrinth(net: &ureq::Agent, words: &str, sort: Sort, offset: u64) -> Result<Page, String> {
@@ -430,10 +452,11 @@ fn modrinth(net: &ureq::Agent, words: &str, sort: Sort, offset: u64) -> Result<P
                 updated: day(&n["date_modified"]),
                 image: trusted_image(&n["icon_url"]),
                 url: format!("https://modrinth.com/mod/{slug}"),
+                grab: None,
             })
         })
         .collect();
-    Ok(Page { mods, total: j["total_hits"].as_u64().unwrap_or(0), next: offset + hits.len() as u64 })
+    Ok(Page { mods, total: j["total_hits"].as_u64().unwrap_or(0), next: offset + hits.len() as u64, ..Default::default() })
 }
 
 fn trusted_image(v: &Value) -> Option<String> {
@@ -443,7 +466,7 @@ fn day(v: &Value) -> String {
     v.as_str().unwrap_or("").chars().take(10).collect()
 }
 /// Site text can hold line breaks and web formatting; the cards show one plain paragraph.
-fn tidy(s: &str) -> String {
+pub fn tidy(s: &str) -> String {
     let mut out = String::new();
     let mut tag = false;
     for c in s.chars() {
@@ -459,7 +482,7 @@ fn tidy(s: &str) -> String {
     }
     // A lone "<" is ordinary text, not the start of a tag.
     let out = if tag { s.replace(char::is_control, " ") } else { out };
-    let out = out.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">");
+    let out = out.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&#039;", "'").replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">");
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -775,11 +798,11 @@ mod tests {
             (Search::Nexus("americantrucksimulator"), "", ""), (Search::Nexus("farmingsimulator25"), "", ""),
             (Search::NexusByName, "Elden Ring", ""), (Search::Modrinth, "", "sodium"),
         ] {
-            let p = search(&net, how, game, words, Sort::Popular, 0).unwrap();
+            let p = search(&net, how, &Game { name: game.into(), ..Default::default() }, words, Sort::Popular, 0).unwrap();
             println!("{how:?} total={} first={:?}", p.total, p.mods.first());
             assert!(!p.mods.is_empty() && p.mods.iter().all(|m| site_for(&m.url).is_some()));
             assert!(p.mods.iter().any(|m| m.image.is_some()), "no trusted pictures for {how:?}");
         }
-        assert_eq!(search(&net, Search::NexusByName, "Granny 3", "", Sort::Popular, 0).unwrap().total, 0);
+        assert_eq!(search(&net, Search::NexusByName, &Game { name: "Granny 3".into(), ..Default::default() }, "", Sort::Popular, 0).unwrap().total, 0);
     }
 }

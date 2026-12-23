@@ -34,7 +34,7 @@ pub const FEATURES: [Feature; 10] = [
     feature("free", "Free games", "The Free games page doesn't load."),
     feature("friends", "Friends", "Nobody can add friends or change anything on the Friends page."),
     feature("plugins", "Plugins", "Plugins stop running. Themes too."),
-    feature("discord", "Discord login", "Nobody can sign in. People who already did keep their name and picture."),
+    feature("account", "GameDock account", "Nobody can make an account or add a PC. PCs that are already connected keep working."),
 ];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

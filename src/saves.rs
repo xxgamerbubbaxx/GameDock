@@ -81,6 +81,9 @@ pub fn places(g: &Game, chosen: Option<&Path>, steam: Option<&Path>) -> Vec<Plac
     } else if key.starts_with("grandtheftautov") {
         let name = if key.contains("enhanced") { "GTAV Enhanced" } else { "GTA V" };
         out.push(all(docs.join("Rockstar Games").join(name).join("Profiles")));
+    } else if key.starts_with("stalker2") {
+        let top = env_path("LOCALAPPDATA").join(r"Stalker2\Saved");
+        out.extend([all(top.join(r"Steam\SaveGames")), all(top.join("SaveGames"))]);
     } else if g.store == "Minecraft" {
         out.extend(g.dir.iter().map(|d| all(d.join("saves"))));
     } else {

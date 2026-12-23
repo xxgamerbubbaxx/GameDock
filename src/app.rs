@@ -1,9 +1,11 @@
 //! The window: library, game pages and mods.
 
+use crate::account::Shared;
 use crate::catalog::{self, Origin, Page, Profile, Search, Sort};
 use crate::core::*;
 use crate::fps::{self, Quality, Screen};
 use crate::free::{self, Free, Get};
+use crate::freely::Grab;
 use crate::graphics::{self, Preset};
 use crate::identify::{self, Found, Match};
 use crate::news::{self, Feeds, News};
@@ -82,6 +84,8 @@ enum Tab {
 /// The mod browser of the game page that is open.
 struct Browser {
     profile: Profile,
+    /// Showing the mods that need no login.
+    open: bool,
     words: String,
     sort: Sort,
     page: Page,
@@ -110,6 +114,8 @@ enum Dialog {
     DropPlugin(String, String),
     Restore { game: String, file: PathBuf, text: String },
     DropSave { game: String, file: PathBuf, text: String },
+    Account,
+    DropAccount,
     /// Shown once after an update.
     WhatsNew,
 }
@@ -155,7 +161,12 @@ enum Msg {
     PickedSaves(String, Option<PathBuf>),
     Newer(HashMap<String, Newer>),
     Switches(Option<Switches>),
-    Discord(Result<Discord, String>),
+    Entered(Result<crate::account::Entry, String>),
+    /// A code for another PC or for recovery, and how many seconds it lasts.
+    Code(Result<(String, Option<f64>), String>),
+    OthersOut(Result<(), String>),
+    Synced { key: String, mine: Shared, result: Result<(Shared, bool), friends::Trouble> },
+    AccountGone(Result<(), String>),
     /// The year in review as a picture.
     Shot(ColorImage),
     Finished(Result<String, String>),
@@ -229,9 +240,16 @@ enum Act {
     SaveBackups(bool),
     ModOn(String, bool),
     GetNewer(String),
-    Discord,
-    DiscordStop,
-    DiscordOut,
+    /// Gets a mod without its website and installs it.
+    Grab(String, catalog::Mod),
+    /// Mods without a login, or the big site that needs one.
+    Open(bool),
+    /// Joins a GameDock account with a code, or makes one without.
+    Enter(Option<String>),
+    NewCode(&'static str),
+    SignOut,
+    SignOutOthers,
+    DropAccount,
     Intro(bool),
 }
 
@@ -331,8 +349,11 @@ pub struct App {
     /// Frames since the review was asked for as a picture, and its size.
     snap: Option<(u32, Vec2)>,
     snap_from: Pos2,
-    /// Set while the browser is open for signing in with Discord.
-    discord_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    typed_code: String,
+    /// The code on screen, and until when it works. A recovery code doesn't run out.
+    shown_code: Option<(String, Option<f64>)>,
+    syncing: bool,
+    sync_at: f64,
     /// When the startup animation began, and how many frames were drawn before that.
     intro: Option<(f64, u8)>,
     /// Finished downloads waiting for their turn.
@@ -431,7 +452,10 @@ impl App {
             pad_moves: vec![],
             snap: None,
             snap_from: Pos2::ZERO,
-            discord_stop: None,
+            typed_code: String::new(),
+            shown_code: None,
+            syncing: false,
+            sync_at: 1.0,
             intro: None,
             caught: Default::default(),
         };
@@ -446,9 +470,6 @@ impl App {
         app.use_plugins(&cc.egui_ctx);
         if !app.saved.no_intro && !cfg!(feature = "shots") && extras::animations_wanted() {
             app.intro = Some((0.0, 0));
-        }
-        if let Some(d) = &app.saved.discord {
-            app.my_name = d.name.chars().take(24).collect();
         }
         let version = env!("CARGO_PKG_VERSION");
         if app.saved.seen_version != version {
@@ -518,12 +539,12 @@ impl App {
 
     fn search(&mut self, ctx: &Context, more: bool) {
         let View::Game(id) = &self.view else { return };
-        let Some(name) = self.game(id).map(|g| g.name.clone()) else { return };
+        let Some(g) = self.game(id).cloned() else { return };
         self.ticket += 1;
         let ticket = self.ticket;
         let Some(b) = &mut self.browser else { return };
-        let Some(how) = b.profile.search else { return };
-        let asked = (id.clone(), b.words.trim().to_lowercase(), b.sort as u8);
+        let Some(how) = (if b.open { Some(Search::Free) } else { b.profile.search }) else { return };
+        let asked = (id.clone(), b.words.trim().to_lowercase(), b.sort as u8 + if b.open { 10 } else { 0 });
         if !more {
             if let Some((_, page)) = self.recent.get(&asked).filter(|(when, _)| now() < when + REMEMBER) {
                 b.page = page.clone();
@@ -536,7 +557,7 @@ impl App {
         (b.loading, b.error, b.ticket, b.typed_at) = (true, None, ticket, None);
         let (words, sort, offset, net) = (b.words.clone(), b.sort, b.page.next, self.net.clone());
         self.background(ctx, move || {
-            Msg::Found { ticket, asked, more, result: catalog::search(&net, how, &name, &words, sort, offset) }
+            Msg::Found { ticket, asked, more, result: catalog::search(&net, how, &g, &words, sort, offset) }
         });
     }
 
@@ -647,7 +668,13 @@ impl App {
                 self.circle = None;
                 self.say(ctx, "Friends is off and your friends data is deleted.", GOOD);
             }
+            // With an account, the next sync sorts it out.
+            Report::Unknown if self.saved.account.is_some() => self.sync_at = 0.0,
             Report::Unknown => self.friends_lost = true,
+            Report::Off => {
+                self.change(ctx, |s| s.friends_key = None);
+                self.circle = None;
+            }
             Report::Failed { text, asked: true } => self.say(ctx, text, BAD),
             Report::Failed { text, asked: false } => self.trouble = Some(text),
         }
@@ -954,7 +981,26 @@ impl App {
                         self.use_plugins(ctx);
                     }
                 }
-                Msg::Discord(result) => self.discord_news(ctx, result),
+                Msg::Entered(result) => self.entered(ctx, result),
+                Msg::Code(result) => self.code_news(ctx, result),
+                Msg::OthersOut(result) => {
+                    self.busy = None;
+                    match result {
+                        Ok(()) => self.say(ctx, "Your other PCs are signed out.", GOOD),
+                        Err(e) => self.say(ctx, e, BAD),
+                    }
+                }
+                Msg::Synced { key, mine, result } => self.synced(ctx, key, mine, result),
+                Msg::AccountGone(result) => {
+                    self.busy = None;
+                    match result {
+                        Ok(()) => {
+                            self.signed_out(ctx);
+                            self.say(ctx, "Your account is deleted. What's on this PC stays.", GOOD);
+                        }
+                        Err(e) => self.say(ctx, e, BAD),
+                    }
+                }
                 Msg::Shot(image) => {
                     ctx.copy_image(image);
                     self.say(ctx, "Copied. Paste it wherever you want to share it.", GOOD);
@@ -1081,6 +1127,7 @@ impl App {
             let Some(profile) = self.game(id).map(catalog::profile) else { return };
             let blocked = profile.blocked.is_some();
             self.browser = Some(Browser {
+                open: profile.search != Some(Search::Modrinth),
                 profile,
                 words: String::new(),
                 sort: Sort::Popular,
@@ -1230,7 +1277,10 @@ impl App {
                     Msg::Finished(done)
                 });
             }
-            Act::Close => self.dialog = None,
+            Act::Close => {
+                self.dialog = None;
+                self.shown_code = None;
+            }
             Act::Quick(game, slug) => self.quick(ctx, game, slug, None),
             Act::ModOn(id, on) => {
                 let Some(m) = self.saved.mods.iter().find(|m| m.id == id) else { return };
@@ -1245,8 +1295,37 @@ impl App {
                     Msg::Finished(done.map(|n| if on { format!("{n} is on again.") } else { format!("{n} is off. The game's own files are back until you switch it on.") }))
                 });
             }
+            Act::Open(open) => {
+                if let Some(b) = &mut self.browser {
+                    b.open = open;
+                }
+                self.search(ctx, false);
+            }
+            Act::Grab(game, m) => {
+                let (Some(grab), Some(target)) = (m.grab, self.game(&game).and_then(|g| catalog::profile(g).target)) else { return };
+                self.busy = Some(format!("Getting {}", m.name));
+                let progress = Progress::new(&m.name);
+                self.progress = Some(progress.clone());
+                let (data, net) = (self.data.clone(), self.net.clone());
+                self.background(ctx, move || {
+                    let work = || -> Result<Plan, String> {
+                        let f = crate::freely::file_for(&net, &grab)?;
+                        progress.restart(&f.name);
+                        let file = web::fetch_file(&data, &f, &progress)?;
+                        let download = file.parent().map(|d| Staging(d.to_path_buf()));
+                        let plan = installer::prepare(&data, &file, &target, Some(f.site))?;
+                        let known = installer::Known { page: f.page, version: f.version, stamp: 0 };
+                        Ok(Plan { name: m.name, known, needs: f.needs, _download: download, ..plan })
+                    };
+                    Msg::Planned { game, quick: true, result: work() }
+                });
+            }
             Act::GetNewer(id) => {
-                let (Some(n), Some(game)) = (self.newer.get(&id).cloned(), self.saved.mods.iter().find(|m| m.id == id).map(|m| m.game_id.clone())) else { return };
+                let (Some(n), Some(old)) = (self.newer.get(&id).cloned(), self.saved.mods.iter().find(|m| m.id == id).cloned()) else { return };
+                let game = old.game_id.clone();
+                if let Some(m) = crate::freely::again(&old) {
+                    return self.act(ctx, Act::Grab(game, m));
+                }
                 match n.url.rsplit('/').next().filter(|_| n.one_click) {
                     Some(project) => self.quick(ctx, game, project.to_string(), Some(id)),
                     None => {
@@ -1256,7 +1335,7 @@ impl App {
                 }
             }
             a @ (Act::BackUp(_) | Act::Restore(..) | Act::PickSaves(_) | Act::OwnSaves(_) | Act::DropSave(..)) => self.saves_act(ctx, a),
-            a @ (Act::Discord | Act::DiscordStop | Act::DiscordOut) => self.discord_act(ctx, a),
+            a @ (Act::Enter(_) | Act::NewCode(_) | Act::SignOut | Act::SignOutOthers | Act::DropAccount) => self.account_act(ctx, a),
             Act::SaveBackups(on) => self.change(ctx, |s| s.no_save_backup = !on),
             Act::Intro(on) => {
                 self.change(ctx, |s| s.no_intro = !on);
@@ -1264,7 +1343,10 @@ impl App {
                     self.intro = Some((0.0, 0));
                 }
             }
-            Act::Ask(d) => self.dialog = Some(d),
+            Act::Ask(d) => {
+                self.shown_code = None;
+                self.dialog = Some(d);
+            }
             Act::Copy(text) => {
                 ctx.copy_text(text);
                 self.say(ctx, "Copied. Send it to a friend.", GOOD);
@@ -1276,6 +1358,7 @@ impl App {
                     (self.friends_lost, self.friends_busy, self.circle) = (false, false, None);
                     self.change(ctx, |s| s.friends_key = None);
                 }
+                let ask = if let Ask::Join(name, _) = ask { Ask::Join(name, self.saved.account.as_ref().map(|a| a.key.clone())) } else { ask };
                 if self.ask.send(ask).is_err() {
                     self.friends_busy = false;
                     self.say(ctx, "Friends stopped working. Close GameDock and open it again.", BAD);
@@ -1559,16 +1642,10 @@ impl App {
             None if self.saved.friends_key.is_some() => ("Friends".into(), "Connecting".into(), dim_color()),
             None => ("Friends".into(), "Not turned on".into(), dim_color()),
         };
-        let name = self.saved.discord.as_ref().filter(|_| self.circle.is_none()).map_or(name, |d| d.name.clone());
-        let about = if self.saved.discord.is_some() && self.circle.is_none() && self.saved.friends_key.is_none() { "Friends is off".into() } else { about };
-        let face = self.my_picture();
         match self.circle.as_ref().and_then(|c| c.name.chars().find(|c| c.is_alphanumeric())) {
             Some(letter) => ui.painter().text(spot, Align2::CENTER_CENTER, letter.to_uppercase(), bold(15.0), accent_color()),
             None => ui.painter().text(spot, Align2::CENTER_CENTER, icon::PERSON, icons(14.0), dim_color()),
         };
-        if let Some(t) = face {
-            picture(ui, &t, Rect::from_center_size(spot, Vec2::splat(32.0)), 16, 0.5);
-        }
         let room = rect.width() - 60.0;
         let name = clipped(ui.painter(), &name, bold(13.5), ink_color(), room, 1);
         ui.painter().galley(pos2(rect.left() + 52.0, rect.top() + 8.0), name, ink_color());
@@ -2164,27 +2241,13 @@ impl App {
                     acts.push(Act::SaveBackups(self.saved.no_save_backup));
                 }
             });
-            let me = self.saved.discord.as_ref().map(|d| d.name.clone());
-            let about = match &me {
-                Some(name) => format!("Signed in as {name}. Your name and picture show at the bottom left, only on this PC."),
-                None if self.discord_stop.is_some() => "Finish signing in on Discord's page in your browser.".into(),
-                None => "Shows your Discord name and picture in GameDock. You don't need it for anything else.".into(),
-            };
-            if crate::discord::ready() || cfg!(feature = "dev") {
-                line(ui, "Discord", &about, &mut |ui| {
-                    if me.is_some() {
-                        if button(ui, "", "Sign out", Kind::Plain).clicked() {
-                            acts.push(Act::DiscordOut);
-                        }
-                    } else if self.discord_stop.is_some() {
-                        if button(ui, "", "Cancel", Kind::Plain).clicked() {
-                            acts.push(Act::DiscordStop);
-                        }
-                    } else if button(ui, icon::PERSON, "Sign in", Kind::Plain).clicked() {
-                        acts.push(Act::Discord);
-                    }
-                });
-            }
+            let mine = self.saved.account.is_some();
+            let about = if mine { "On. Your friends, favorites, hidden games, theme and plugins are the same on every PC you add." } else { "Off. Set it up to have the same friends, favorites and theme on all your PCs. No email or password." };
+            line(ui, "GameDock account", about, &mut |ui| {
+                if button(ui, icon::PERSON, if mine { "Manage" } else { "Set up" }, Kind::Plain).clicked() {
+                    acts.push(Act::Ask(Dialog::Account));
+                }
+            });
             line(ui, "Startup animation", "Plays for a moment when GameDock opens. Click to skip it.", &mut |ui| {
                 if switch(ui, !self.saved.no_intro, "Startup animation") {
                     acts.push(Act::Intro(self.saved.no_intro));
@@ -2798,8 +2861,25 @@ impl App {
         }
         let time = ui.input(|i| i.time);
         let Some(b) = &mut self.browser else { return };
-        let Some(how) = profile.search else { return };
-        let site = if how == Search::Modrinth { "Modrinth" } else { "Nexus Mods" };
+        if b.profile.search != Some(Search::Modrinth) {
+            let options: &[(bool, &str)] = if profile.search.is_some() { &[(true, "No login needed"), (false, "Nexus Mods (login)")] } else { &[(true, "No login needed")] };
+            let picked = ui.horizontal(|ui| choice(ui, b.open, options)).inner;
+            if let Some(open) = picked {
+                acts.push(Act::Open(open));
+            }
+        }
+        let Some(how) = (if b.open { Some(Search::Free) } else { profile.search }) else { return };
+        let site = match how {
+            Search::Modrinth => "Modrinth",
+            Search::Free => "mods",
+            _ => "Nexus Mods",
+        };
+        if how == Search::Free && !b.loading && b.error.is_none() && b.page.mods.is_empty() && b.words.trim().is_empty() {
+            ui.add_space(30.0);
+            let text = if profile.links.is_empty() { "I found no mods for this game that work without a login." } else { "Nothing to list here for this game. The sites above need no login either." };
+            ui.vertical_centered(|ui| ui.label(RichText::new(text).color(dim_color()).font(body(15.0))));
+            return;
+        }
         // A game Nexus doesn't know needs one plain sentence, not an empty search form.
         if how == Search::NexusByName && !b.loading && b.error.is_none() && b.page.total == 0 && b.words.trim().is_empty() {
             ui.add_space(30.0);
@@ -2827,11 +2907,12 @@ impl App {
         }
         if b.page.total > 0 {
             let count = if b.page.total == 1 { "1 mod".into() } else { format!("{} mods", count_text(b.page.total)) };
-            ui.label(RichText::new(format!("{count} on {site}. Click one to read about it.")).color(dim_color()).font(body(13.0)));
+            let place = if b.page.from.is_empty() { site.to_string() } else { b.page.from.clone() };
+            ui.label(RichText::new(format!("{count} on {place}. Click one to read about it.")).color(dim_color()).font(body(13.0)));
         }
 
         let slow = time - b.asked_at > 4.0;
-        let (mods, loading, error, more) = (b.page.mods.clone(), b.loading, b.error.clone(), b.page.next < b.page.total);
+        let (mods, loading, error, more) = (b.page.mods.clone(), b.loading, b.error.clone(), if b.open { b.page.more } else { b.page.next < b.page.total });
         let gap = 12.0;
         let room = ui.available_width();
         let columns = ((room + gap) / (330.0 + gap)).floor().max(1.0);
@@ -2842,7 +2923,10 @@ impl App {
                 ui.horizontal(|ui| {
                     for m in row {
                         let install = match (&self.view, m.url.strip_prefix("https://modrinth.com/mod/")) {
+                            _ if matches!(m.grab, Some(Grab::Workshop(_))) => Some(Act::InSteam(m.url.clone())),
                             _ if profile.target.is_none() => None,
+                            (View::Game(id), _) if m.grab.is_some() => Some(Act::Grab(id.clone(), m.clone())),
+                            _ if how == Search::Free => Some(Act::Link(m.url.clone())),
                             (View::Game(id), Some(slug)) => Some(Act::Quick(id.clone(), slug.into())),
                             // Nexus only lets people start the download themselves, so go straight to its files.
                             _ => Some(Act::Link(format!("{}?tab=files", m.url))),
@@ -2895,7 +2979,7 @@ impl App {
         let room = rect.right() - x - 12.0;
         let name = clipped(ui.painter(), &m.name, bold(14.5), ink_color(), room, 1);
         ui.painter().galley(pos2(x, rect.top() + 9.0), name, ink_color());
-        let line = clipped(ui.painter(), &format!("{}  ·  {} downloads", m.author, count_text(m.downloads)), body(12.0), dim_color(), room, 1);
+        let line = clipped(ui.painter(), &if m.downloads > 0 { format!("{}  ·  {} downloads", m.author, count_text(m.downloads)) } else { m.author.clone() }, body(12.0), dim_color(), room, 1);
         ui.painter().galley(pos2(x, rect.top() + 30.0), line, dim_color());
         let about = clipped(ui.painter(), &m.summary, body(12.5), ink_color(), room, 2);
         ui.painter().galley(pos2(x, rect.top() + 50.0), about, ink_color());
@@ -2903,9 +2987,14 @@ impl App {
         let label = m.name.clone();
         resp.widget_info(move || WidgetInfo::labeled(Role::Link, true, &label));
         if let Some(act) = install {
-            let spot = Rect::from_min_max(pos2(rect.right() - 112.0, rect.bottom() - 42.0), rect.max - vec2(8.0, 8.0));
+            let spot = Rect::from_min_max(pos2(rect.right() - 170.0, rect.bottom() - 42.0), rect.max - vec2(8.0, 8.0));
+            let (glyph, label) = match (&act, &m.grab) {
+                (Act::InSteam(_), _) => (icon::OPEN, "Get in Steam"),
+                (Act::Link(url), None) if !url.contains("nexusmods.com") => (icon::OPEN, "Open page"),
+                _ => (icon::DOWNLOAD, "Install"),
+            };
             let mut child = ui.new_child(UiBuilder::new().max_rect(spot).layout(Layout::right_to_left(Align::Center)));
-            if button(&mut child, icon::DOWNLOAD, "Install", Kind::Primary).clicked() {
+            if button(&mut child, glyph, label, Kind::Primary).clicked() {
                 acts.push(act);
                 return;
             }
@@ -2941,6 +3030,7 @@ impl App {
                 };
                 let mut sites: Vec<&str> = p.links.iter().map(|l| l.0.as_str()).collect();
                 match p.search {
+                    Some(Search::Free) => {}
                     Some(Search::Nexus(_)) => sites.push("Nexus Mods"),
                     Some(Search::Modrinth) => sites.push("Modrinth"),
                     Some(Search::NexusByName) => sites.push("Checks Nexus Mods when opened"),
@@ -3207,7 +3297,7 @@ impl App {
             let ready = !self.my_name.trim().is_empty() && !self.friends_busy;
             let clicked = ui.add_enabled_ui(ready, |ui| button(ui, icon::FRIENDS, "Turn on friends", Kind::Primary).clicked()).inner;
             if ready && (enter || clicked) {
-                acts.push(Act::Friends(Ask::Join(self.my_name.trim().into())));
+                acts.push(Act::Friends(Ask::Join(self.my_name.trim().into(), None)));
             }
             if self.friends_busy {
                 ui.add(Spinner::new().size(20.0).color(accent_color()));
@@ -3410,7 +3500,7 @@ impl App {
             return;
         }
         let shown = match &self.dialog {
-            None | Some(Dialog::Surprise(_) | Dialog::Edit(_)) => return,
+            None | Some(Dialog::Surprise(_) | Dialog::Edit(_) | Dialog::Account) => return,
             Some(Dialog::WhatsNew) => modal("new").show(ctx, |ui| {
                 ui.set_width(480.0);
                 let notes = patch_notes();
@@ -3467,6 +3557,20 @@ impl App {
                     }
                     if !back && button(ui, icon::DELETE, "Delete", Kind::Danger).clicked() {
                         acts.push(Act::DropSave(game.clone(), file.clone()));
+                    }
+                    if button(ui, "", "Cancel", Kind::Plain).clicked() {
+                        acts.push(Act::Close);
+                    }
+                });
+            }),
+            Some(Dialog::DropAccount) => modal("drop-account").show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.label(RichText::new("Delete your account?").font(title(21.0)));
+                ui.add(Label::new("GameDock's server deletes your synced settings, your friend code and your whole friends list, for every PC. This can't be undone. Your games, mods and what's set on this PC stay.").wrap());
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if button(ui, icon::DELETE, "Delete account", Kind::Danger).clicked() {
+                        acts.push(Act::DropAccount);
                     }
                     if button(ui, "", "Cancel", Kind::Plain).clicked() {
                         acts.push(Act::Close);
@@ -3563,6 +3667,9 @@ impl App {
                     line(ui, icon::SHIELD, accent_color(), format!("Replaces {}. Copies are kept so you can undo this.", plural(plan.replaces.len(), "existing file")));
                 }
                 let extra = if plan.skipped > 0 { format!(". Leaves out {} the game doesn't need", plural(plan.skipped, "file")) } else { String::new() };
+                if !plan.needs.is_empty() {
+                    line(ui, icon::MODS, accent_color(), format!("Also needs {}. Install {} too.", plan.needs.join(", "), if plan.needs.len() == 1 { "that" } else { "those" }));
+                }
                 line(ui, icon::FOLDER, dim_color(), format!("Puts {} in {}{extra}", plural(plan.files.len(), "file"), plan.root.display()));
                 ScrollArea::vertical().max_height(130.0).auto_shrink([false, true]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
@@ -3710,6 +3817,7 @@ impl eframe::App for App {
             }
         }
         self.dialogs(&ctx, &mut acts);
+        self.account_dialog(&ctx, &mut acts);
         #[cfg(feature = "dev")]
         self.desk.show(&ctx, &self.data, self.update.is_some());
         self.surprise_dialog(&ctx, &mut acts);
@@ -3720,6 +3828,7 @@ impl eframe::App for App {
         self.take_picture(&ctx);
         self.intro(&ctx);
         self.chores(&ctx);
+        self.account_chores(&ctx);
         for a in acts {
             self.act(&ctx, a);
         }
@@ -3926,6 +4035,8 @@ mod shots {
                         }
                         Some(Dialog::WhatsNew) => {}
                         Some(Dialog::Restore { game, file, .. }) => self.act(ctx, Act::Restore(game, file)),
+                        Some(Dialog::Account) => {}
+                        Some(Dialog::DropAccount) => self.act(ctx, Act::DropAccount),
                         Some(Dialog::DropSave { game, file, .. }) => self.act(ctx, Act::DropSave(game, file)),
                         None => eprintln!("no dialog to accept"),
                     },
@@ -3949,6 +4060,21 @@ mod shots {
                     "tab" => {
                         let tab = match arg.as_str() { "news" => Tab::News, "saves" => Tab::Saves, "installed" => Tab::Installed, _ => Tab::Graphics };
                         self.act(ctx, Act::Tab(tab));
+                    }
+                    "enter" => self.act(ctx, Act::Enter(Some(arg).filter(|a| !a.is_empty()))),
+                    // Trades codes between two test copies through a file.
+                    "tell" => std::fs::write(arg, &self.shown_code.as_ref().unwrap().0).unwrap(),
+                    "enter-from" => self.act(ctx, Act::Enter(Some(std::fs::read_to_string(arg).unwrap()))),
+                    "newcode" => self.act(ctx, Act::NewCode(if arg == "pair" { "pair" } else { "recovery" })),
+                    "fav" => self.act(ctx, Act::Favorite(arg)),
+                    "plug" => self.act(ctx, Act::Toggle(arg)),
+                    "signout" => self.act(ctx, Act::SignOut),
+                    "ask" => self.act(ctx, Act::Ask(if arg == "drop" { Dialog::DropAccount } else { Dialog::Account })),
+                    "open" if arg == "nexus" => self.act(ctx, Act::Open(false)),
+                    "grab" => {
+                        let View::Game(id) = self.view.clone() else { return };
+                        let m = self.browser.as_ref().unwrap().page.mods.iter().find(|m| m.name.contains(&arg)).unwrap().clone();
+                        self.act(ctx, Act::Grab(id, m));
                     }
                     "review" => self.act(ctx, Act::Show(View::Review)),
                     "picture" => self.snap = Some((0, vec2(900.0, 560.0))),
@@ -3982,7 +4108,7 @@ mod shots {
                         self.act(ctx, Act::Preset(id, match arg.as_str() { "fps" => Some(Preset::Fps), "looks" => Some(Preset::Looks), _ => None }));
                     }
                     "settings" => self.act(ctx, Act::Show(View::Settings)),
-                    "join" => self.act(ctx, Act::Friends(Ask::Join(arg))),
+                    "join" => self.act(ctx, Act::Friends(Ask::Join(arg, None))),
                     "add" => {
                         self.their_code = arg.clone();
                         self.act(ctx, Act::Friends(Ask::Do { path: "add", body: serde_json::json!({ "code": arg }), said: "Sent.".into() }));
@@ -4010,7 +4136,7 @@ mod shots {
                         let done = look::prepare_photo(Path::new(&arg), &self.data.join("background.jpg"));
                         let _ = self.send.send(Msg::Photo(Some(done)));
                     }
-                    "close" => self.dialog = None,
+                    "close" => self.act(ctx, Act::Close),
                     "plugin" => self.act(ctx, Act::Show(View::Plugin(arg))),
                     "toggle" => self.act(ctx, Act::Toggle(arg)),
                     "click" => {

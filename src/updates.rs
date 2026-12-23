@@ -26,7 +26,7 @@ pub fn check(net: &ureq::Agent, games: &[(Game, Vec<InstalledMod>)]) -> HashMap<
             }
             continue;
         }
-        out.extend(mods.iter().filter_map(|m| Some((m.id.clone(), thunderstore(net, m)?))));
+        out.extend(mods.iter().filter_map(|m| Some((m.id.clone(), thunderstore(net, m).or_else(|| github(net, m))?))));
         if mods.iter().any(|m| m.page.starts_with("nexus:")) {
             let section = match catalog::profile(g).search {
                 Some(Search::Nexus(s)) => Some(s.to_string()),
@@ -66,7 +66,14 @@ fn thunderstore(net: &ureq::Agent, m: &InstalledMod) -> Option<Newer> {
     let (space, name) = m.page.strip_prefix("thunderstore:")?.split_once('/')?;
     let j = get(net, &format!("https://thunderstore.io/api/experimental/package/{space}/{name}/"))?;
     let version = j["latest"]["version_number"].as_str()?;
-    higher(version, &m.version).then(|| Newer { version: version.into(), one_click: false, url: format!("https://thunderstore.io/package/{space}/{name}/") })
+    higher(version, &m.version).then(|| Newer { version: version.into(), one_click: true, url: format!("https://thunderstore.io/package/{space}/{name}/") })
+}
+
+fn github(net: &ureq::Agent, m: &InstalledMod) -> Option<Newer> {
+    let repo = m.page.strip_prefix("github:")?;
+    let j = get(net, &format!("https://api.github.com/repos/{repo}/releases/latest"))?;
+    let version = j["tag_name"].as_str()?.trim_start_matches('v');
+    higher(version, &m.version).then(|| Newer { version: version.chars().take(30).collect(), one_click: true, url: format!("https://github.com/{repo}") })
 }
 
 fn nexus(net: &ureq::Agent, mods: &[&InstalledMod], section: &str) -> Vec<(String, Newer)> {

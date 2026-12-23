@@ -228,6 +228,23 @@ pub fn fetch(data: &Path, url: &str, name: &str, progress: &Progress) -> Result<
     Ok(dir.join(name))
 }
 
+/// Downloads a file that GameDock looked up itself.
+pub fn fetch_file(data: &Path, f: &crate::freely::File, progress: &Progress) -> Result<PathBuf, String> {
+    use ureq::ResponseExt;
+    let failed = |_| "The download didn't finish. Try again.".to_string();
+    let mut answer = crate::catalog::agent_with(std::time::Duration::from_secs(900)).get(&f.url).call().map_err(failed)?;
+    if !crate::freely::may_come_from(f.site, &answer.get_uri().to_string()) {
+        return Err("That download comes from a place GameDock doesn't know, so I stopped it.".into());
+    }
+    let bytes = progress.read(&mut answer, 2_000_000_000).map_err(failed)?;
+    if f.sha256.as_ref().is_some_and(|h| *h != crate::updater::hash_of(&bytes)) {
+        return Err("The download was damaged on the way, so I didn't install it. Try again.".into());
+    }
+    let dir = downloads(data).join(installer::unique());
+    std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(&f.name), bytes)).map_err(|e| format!("Couldn't save the download: {e}"))?;
+    Ok(dir.join(&f.name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

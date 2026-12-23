@@ -90,15 +90,8 @@ pub struct State {
     pub diary: BTreeMap<u16, HashMap<String, u64>>,
     pub counting_since: u64,
     pub no_intro: bool,
-    pub discord: Option<Discord>,
-}
-
-/// What someone who signed in with Discord wants to see here. Nothing else is kept.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Discord {
-    pub name: String,
-    pub picture: bool,
+    /// Set once this PC is part of a GameDock account. Then `friends_key` is that account's key too.
+    pub account: Option<crate::account::Account>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

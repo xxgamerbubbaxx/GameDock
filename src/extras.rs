@@ -1,11 +1,12 @@
-//! Screens and actions around the library: save backups, year in review, controllers, signing in
-//! with Discord and the startup animation.
+//! Screens and actions around the library: save backups, year in review, controllers, the GameDock
+//! account and the startup animation.
 
 use super::*;
 use crate::pad::Press;
 use crate::saves::{self, Backup, Kind as Copy_, Place};
-use crate::{discord, switches};
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::account::{self, Account, Shared};
+use crate::switches;
+use std::sync::atomic::Ordering;
 
 /// The Saves tab of the open game.
 pub struct Shelf {
@@ -25,7 +26,7 @@ impl App {
     /// The feature an action belongs to. Undoing things never belongs to one.
     pub(super) fn feature_of(act: &Act) -> Option<&'static str> {
         Some(match act {
-            Act::Quick(..) | Act::PickMod(_) | Act::Install(..) | Act::GetNewer(_) => "mods",
+            Act::Quick(..) | Act::Grab(..) | Act::PickMod(_) | Act::Install(..) | Act::GetNewer(_) => "mods",
             Act::Link(url) if catalog::site_for(url).is_some_and(|s| s.name != "Steam Workshop") => "sites",
             Act::Friends(ask) if !matches!(ask, Ask::Leave | Ask::Forget) => "friends",
             Act::LoadFree | Act::GetFree(_) => "free",
@@ -33,7 +34,7 @@ impl App {
             Act::Preset(_, Some(_)) => "presets",
             Act::BackUp(_) | Act::Restore(..) => "saves",
             Act::AddPlugin(_) | Act::PluginClick(..) => "plugins",
-            Act::Discord => "discord",
+            Act::Enter(_) | Act::NewCode("pair") => "account",
             _ => return None,
         })
     }
@@ -314,53 +315,246 @@ impl App {
         ctx.request_repaint();
     }
 
-    // ------------------------------------------------------------ Discord
+    // ------------------------------------------------------------ GameDock account
 
-    pub(super) fn discord_act(&mut self, ctx: &Context, act: Act) {
-        match act {
-            Act::Discord if !discord::ready() => self.say(ctx, "GameDock has to be registered with Discord first. Claude has the steps.", BAD),
-            Act::Discord if self.discord_stop.is_none() => {
-                let stop = Arc::new(AtomicBool::new(false));
-                self.discord_stop = Some(stop.clone());
-                let data = self.data.clone();
-                self.background(ctx, move || Msg::Discord(discord::sign_in(&data, &stop, |url| open(url, "", None))));
+    pub(super) fn account_act(&mut self, ctx: &Context, act: Act) {
+        let key = self.saved.account.as_ref().map(|a| a.key.clone());
+        match (act, key) {
+            (Act::Enter(code), None) => {
+                self.busy = Some(if code.is_some() { "Connecting this PC" } else { "Making your account" }.into());
+                let friends_key = self.saved.friends_key.clone();
+                self.background(ctx, move || Msg::Entered(account::enter(code.as_deref(), friends_key)));
             }
-            Act::DiscordStop => {
-                if let Some(s) = &self.discord_stop {
-                    s.store(true, Ordering::Relaxed);
-                }
+            (Act::NewCode(what), Some(key)) => {
+                self.busy = Some("Making a code".into());
+                self.background(ctx, move || Msg::Code(account::code(&key, what).map_err(friends::Trouble::text)));
             }
-            Act::DiscordOut => {
-                self.change(ctx, |s| s.discord = None);
-                let _ = std::fs::remove_file(discord::picture_file(&self.data));
-                self.pictures.forget("discord");
-                self.say(ctx, "Signed out of Discord.", GOOD);
+            (Act::SignOut, Some(key)) => {
+                self.dialog = None;
+                // This PC forgets its key either way, so there's nothing to wait for.
+                std::thread::spawn(move || account::end(&key, "signout"));
+                self.signed_out(ctx);
+                self.say(ctx, "This PC is signed out. Your settings are still here.", GOOD);
+            }
+            (Act::SignOutOthers, Some(key)) => {
+                self.busy = Some("Signing out your other PCs".into());
+                self.background(ctx, move || Msg::OthersOut(account::end(&key, "others")));
+            }
+            (Act::DropAccount, Some(key)) => {
+                self.dialog = None;
+                self.busy = Some("Deleting your account".into());
+                self.background(ctx, move || Msg::AccountGone(account::end(&key, "forget")));
             }
             _ => {}
         }
     }
 
-    pub(super) fn discord_news(&mut self, ctx: &Context, result: Result<Discord, String>) {
-        self.discord_stop = None;
-        // The browser is in front now.
-        ctx.send_viewport_cmd(ViewportCommand::Focus);
+    pub(super) fn entered(&mut self, ctx: &Context, result: Result<account::Entry, String>) {
+        self.busy = None;
         match result {
-            Ok(me) => {
-                self.pictures.forget("discord");
-                if self.my_name.trim().is_empty() {
-                    self.my_name = me.name.chars().take(24).collect();
-                }
-                self.say(ctx, format!("Hi {}! You're signed in with Discord.", me.name), GOOD);
-                self.change(ctx, |s| s.discord = Some(me));
+            Ok(e) => {
+                self.typed_code.clear();
+                // Starting from nothing keeps what is on this PC and adds what is in the account.
+                self.change(ctx, |s| s.account = Some(Account { key: e.key.clone(), base: Shared::default() }));
+                self.friends_of_account(ctx, &e.key, e.friends);
+                self.sync_at = 0.0;
+                self.shown_code = e.recovery.map(|c| (c, None));
+                self.dialog = self.shown_code.is_some().then_some(Dialog::Account);
+                self.say(ctx, if self.shown_code.is_some() { "Your account is ready." } else { "This PC is connected. Your friends and settings are on their way." }, GOOD);
             }
             Err(e) => self.say(ctx, e, BAD),
         }
     }
 
-    pub(super) fn my_picture(&mut self) -> Option<TextureHandle> {
-        self.saved.discord.as_ref().filter(|d| d.picture)?;
-        let file = discord::picture_file(&self.data);
-        self.pictures.get("discord", 128, || Some(Source::File(file)))
+    pub(super) fn code_news(&mut self, ctx: &Context, result: Result<(String, Option<f64>), String>) {
+        self.busy = None;
+        match result {
+            Ok((code, seconds)) => {
+                self.shown_code = Some((code, seconds.map(|s| ctx.input(|i| i.time) + s)));
+                self.dialog = Some(Dialog::Account);
+            }
+            Err(e) => self.say(ctx, e, BAD),
+        }
+    }
+
+    /// Making an account, joining one, showing a code and looking after it.
+    pub(super) fn account_dialog(&mut self, ctx: &Context, acts: &mut Vec<Act>) {
+        if self.busy.is_some() || !matches!(self.dialog, Some(Dialog::Account)) {
+            return;
+        }
+        let frame = Frame::new().fill(side_color()).stroke(Stroke::new(1.0, line_color())).corner_radius(12.0).inner_margin(24.0);
+        let shown = Modal::new(Id::unique("account")).frame(frame).backdrop_color(Color32::from_black_alpha(170)).show(ctx, |ui| {
+            ui.set_width(480.0);
+            let say = |ui: &mut Ui, text: &str| {
+                ui.add(Label::new(RichText::new(text).color(dim_color())).wrap());
+            };
+            if let Some((code, until)) = self.shown_code.clone() {
+                let left = until.map(|u| u - ui.input(|i| i.time));
+                ui.label(RichText::new(if left.is_some() { "Type this on your other PC" } else { "Your recovery code" }).font(title(21.0)));
+                match left {
+                    Some(s) if s <= 0.0 => say(ui, "This code has run out. Get a new one."),
+                    Some(s) => {
+                        say(ui, "Open GameDock there, go to Settings, press Set up next to GameDock account, and type this code. It works once.");
+                        say(ui, &format!("It lasts {} more.", if s < 60.0 { "less than a minute".into() } else { plural((s / 60.0).ceil() as usize, "minute") }));
+                        ui.ctx().request_repaint_after_secs(1.0);
+                    }
+                    None => say(ui, "Write it down and keep it somewhere safe. It gets you back in if you lose this PC. Anyone who has it can open your account, so don't share it."),
+                }
+                ui.add_space(6.0);
+                if left.is_none_or(|s| s > 0.0) {
+                    let size = if left.is_some() { 34.0 } else { 23.0 };
+                    ui.vertical_centered(|ui| ui.label(RichText::new(account::spaced(&code)).font(title(size)).color(accent_color())));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if button(ui, icon::DONE, if left.is_some() { "Done" } else { "I saved it" }, Kind::Primary).clicked() {
+                        acts.push(Act::Close);
+                    }
+                    match left {
+                        Some(s) if s <= 0.0 => {
+                            if button(ui, icon::REFRESH, "New code", Kind::Plain).clicked() {
+                                acts.push(Act::NewCode("pair"));
+                            }
+                        }
+                        _ => {
+                            if button(ui, icon::COPY, "Copy", Kind::Plain).clicked() {
+                                ui.ctx().copy_text(account::spaced(&code));
+                            }
+                        }
+                    }
+                });
+                return;
+            }
+            if self.saved.account.is_none() {
+                ui.label(RichText::new("Use GameDock on every PC").font(title(21.0)));
+                say(ui, "Your friends, friend code, favorites, hidden games, theme and plugin choices become the same on all your PCs. Mods and save backups stay on each PC.");
+                ui.add_space(6.0);
+                ui.label(RichText::new("This is my first PC").font(bold(15.0)));
+                if button(ui, icon::PERSON, "Make an account", Kind::Primary).clicked() {
+                    acts.push(Act::Enter(None));
+                }
+                ui.add_space(8.0);
+                ui.label(RichText::new("I have a code").font(bold(15.0)));
+                ui.horizontal(|ui| {
+                    let resp = look::field(ui, icon::ADD, "account-code", &mut self.typed_code, "From your other PC", 300.0, 30);
+                    ui.add_space(8.0);
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let letters = self.typed_code.chars().filter(|c| c.is_ascii_alphanumeric()).count();
+                    let ready = letters == 8 || letters == 20;
+                    if ui.add_enabled_ui(ready, |ui| button(ui, icon::DONE, "Connect", Kind::Plain).clicked()).inner || (enter && ready) {
+                        acts.push(Act::Enter(Some(self.typed_code.trim().to_string())));
+                    }
+                });
+                ui.add_space(8.0);
+                note(ui, icon::SHIELD, GOOD, "No email, name or password. GameDock's server only keeps these settings and your friends list, and you can delete them at any time.");
+                ui.add_space(4.0);
+                if button(ui, "", "Not now", Kind::Plain).clicked() {
+                    acts.push(Act::Close);
+                }
+                return;
+            }
+            ui.label(RichText::new("Your GameDock account").font(title(21.0)));
+            say(ui, "Friends, favorites, hidden games, theme and plugins are the same on every PC you add.");
+            ui.add_space(4.0);
+            for (glyph, name, about, kind, act) in [
+                (icon::ADD, "Add a PC", "Shows a code to type on your other PC.", Kind::Primary, Act::NewCode("pair")),
+                (icon::SHIELD, "New recovery code", "If you lost the old one. The old one stops working.", Kind::Plain, Act::NewCode("recovery")),
+                (icon::BLOCK, "Sign out other PCs", "For a PC you sold or lost. Get a new recovery code too.", Kind::Plain, Act::SignOutOthers),
+                (icon::BACK, "Sign out here", "To come back you need a code from another PC or your recovery code.", Kind::Plain, Act::SignOut),
+                (icon::DELETE, "Delete account", "Deletes the synced settings and your friends list for good.", Kind::Danger, Act::Ask(Dialog::DropAccount)),
+            ] {
+                ui.horizontal(|ui| {
+                    let (spot, _) = ui.allocate_exact_size(vec2(196.0, 34.0), Sense::hover());
+                    let mut child = ui.new_child(UiBuilder::new().max_rect(spot).layout(Layout::left_to_right(Align::Center)));
+                    if button(&mut child, glyph, name, kind).clicked() {
+                        acts.push(act);
+                    }
+                    ui.add(Label::new(RichText::new(about).color(dim_color()).font(body(13.0))).wrap());
+                });
+            }
+            ui.add_space(6.0);
+            if button(ui, "", "Close", Kind::Plain).clicked() {
+                acts.push(Act::Close);
+            }
+        });
+        if shown.should_close() && acts.is_empty() {
+            acts.push(Act::Close);
+        }
+    }
+
+    pub(super) fn signed_out(&mut self, ctx: &Context) {
+        if self.saved.account.as_ref().is_some_and(|a| self.saved.friends_key.as_ref() == Some(&a.key)) {
+            let _ = self.ask.send(Ask::Forget);
+            (self.circle, self.trouble, self.friends_lost) = (None, None, false);
+            self.change(ctx, |s| s.friends_key = None);
+        }
+        self.change(ctx, |s| s.account = None);
+    }
+
+    /// Friends follows the account: on or off everywhere.
+    fn friends_of_account(&mut self, ctx: &Context, key: &str, on: bool) {
+        let using = self.saved.friends_key.as_deref() == Some(key);
+        if on && !using {
+            (self.friends_lost, self.trouble) = (false, None);
+            self.change(ctx, |s| s.friends_key = Some(key.into()));
+            let _ = self.ask.send(Ask::Use(key.into()));
+        } else if !on && self.saved.friends_key.is_some() {
+            let _ = self.ask.send(Ask::Forget);
+            (self.circle, self.friends_lost) = (None, false);
+            self.change(ctx, |s| s.friends_key = None);
+        }
+    }
+
+    /// Syncs shortly after something changed here, and every few minutes for changes made elsewhere.
+    pub(super) fn account_chores(&mut self, ctx: &Context) {
+        let Some(a) = self.saved.account.clone().filter(|_| !self.syncing) else { return };
+        let (time, mine) = (ctx.input(|i| i.time), Shared::of(&self.saved));
+        if mine != a.base {
+            // A moment of rest, so five quick clicks are one save.
+            self.sync_at = self.sync_at.min(time + 3.0);
+            ctx.request_repaint_after_secs(3.1);
+        }
+        if time >= self.sync_at {
+            self.sync_at = time + 300.0;
+            self.syncing = true;
+            self.background(ctx, move || Msg::Synced { result: account::sync(&a.key, &a.base, &mine), key: a.key, mine });
+        }
+    }
+
+    pub(super) fn synced(&mut self, ctx: &Context, key: String, mine: Shared, result: Result<(Shared, bool), friends::Trouble>) {
+        self.syncing = false;
+        // Someone may have signed out, or in as someone else, in the meantime.
+        if self.saved.account.as_ref().is_none_or(|a| a.key != key) {
+            return;
+        }
+        match result {
+            Ok((agreed, friends)) => {
+                let before = Shared::of(&self.saved);
+                let now = Shared::merge(&mine, &before, &agreed);
+                if now != before || self.saved.account.as_ref().is_some_and(|a| a.base != agreed) {
+                    self.change(ctx, |s| {
+                        now.put(s);
+                        if let Some(a) = &mut s.account {
+                            a.base = agreed;
+                        }
+                    });
+                }
+                if now != before {
+                    self.use_plugins(ctx);
+                    self.share_games();
+                }
+                // Turning friends on or off here takes a moment to reach the server.
+                if !self.friends_busy {
+                    self.friends_of_account(ctx, &key, friends);
+                }
+            }
+            Err(friends::Trouble::Unknown) => {
+                self.signed_out(ctx);
+                self.say(ctx, "This PC isn't part of your GameDock account any more. Your settings are still here.", BAD);
+            }
+            // Offline is fine. It tries again by itself.
+            Err(_) => {}
+        }
     }
 
     // ------------------------------------------------------------ controllers
@@ -616,7 +810,7 @@ mod tests {
 
     #[test]
     fn a_broken_feature_can_never_trap_anyone() {
-        for act in [Act::Remove("x".into()), Act::ModOn("x".into(), false), Act::Update, Act::CheckUpdate, Act::Preset("x".into(), None), Act::Friends(Ask::Leave), Act::DiscordOut, Act::ForgetSites, Act::DropPlugin("x".into())] {
+        for act in [Act::Remove("x".into()), Act::ModOn("x".into(), false), Act::Update, Act::CheckUpdate, Act::Preset("x".into(), None), Act::Friends(Ask::Leave), Act::SignOut, Act::SignOutOthers, Act::NewCode("recovery"), Act::DropAccount, Act::ForgetSites, Act::DropPlugin("x".into())] {
             assert_eq!(App::feature_of(&act), None);
         }
         assert_eq!(App::feature_of(&Act::Quick("g".into(), "m".into())), Some("mods"));

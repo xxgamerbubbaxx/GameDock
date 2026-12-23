@@ -39,7 +39,10 @@ pub struct Circle {
 
 #[derive(Clone, Debug)]
 pub enum Ask {
-    Join(String),
+    /// A name, and the account's key when signed in.
+    Join(String, Option<String>),
+    /// Friends is on for the account that was just signed in to.
+    Use(String),
     /// One server action and what to say when it worked.
     Do { path: &'static str, body: Value, said: String },
     Leave,
@@ -56,6 +59,8 @@ pub enum Report {
     Left,
     /// The server has no record of this copy's key.
     Unknown,
+    /// Turned off on another PC with the same account.
+    Off,
     Failed { text: String, asked: bool },
 }
 
@@ -87,7 +92,7 @@ pub fn code_text(code: &str) -> String {
 pub fn start(key: Option<String>, report: impl Fn(Report) + Send + 'static) -> Sender<Ask> {
     let (send, asks) = channel();
     std::thread::spawn(move || {
-        let mut me = Client { net: crate::catalog::agent_with(Duration::from_secs(20)), server: server(), key };
+        let mut me = Client::new(key);
         let mut games: Vec<Playable> = vec![];
         let mut told = String::new();
         let mut hidden = true; // until the server says otherwise, don't mention any game
@@ -116,7 +121,11 @@ pub fn start(key: Option<String>, report: impl Fn(Report) + Send + 'static) -> S
                     me.key = None;
                     continue;
                 }
-                Some(Ask::Join(name)) => me.join(&name),
+                Some(Ask::Use(key)) => {
+                    (me.key, last, hidden) = (Some(key), None, true);
+                    continue;
+                }
+                Some(Ask::Join(name, account)) => me.join(&name, account),
                 Some(Ask::Leave) => me.call("leave", &json!({})).map(|_| {
                     me.key = None;
                     Report::Left
@@ -145,6 +154,10 @@ pub fn start(key: Option<String>, report: impl Fn(Report) + Send + 'static) -> S
                     me.key = None;
                     Report::Unknown
                 }
+                Err(Trouble::Off) => {
+                    me.key = None;
+                    Report::Off
+                }
                 Err(Trouble::Said(text)) => Report::Failed { text, asked },
             });
         }
@@ -152,19 +165,36 @@ pub fn start(key: Option<String>, report: impl Fn(Report) + Send + 'static) -> S
     send
 }
 
-enum Trouble {
+#[derive(Debug)]
+pub enum Trouble {
     Unknown,
+    /// Signed in, but friends is off.
+    Off,
     Said(String),
 }
 
-struct Client {
+impl Trouble {
+    pub fn text(self) -> String {
+        match self {
+            Trouble::Unknown => "You're signed out on this PC. Sign in again.".into(),
+            Trouble::Off => "Friends is off.".into(),
+            Trouble::Said(t) => t,
+        }
+    }
+}
+
+pub struct Client {
     net: ureq::Agent,
     server: String,
     key: Option<String>,
 }
 
 impl Client {
-    fn call(&self, path: &str, body: &Value) -> Result<Value, Trouble> {
+    pub fn new(key: Option<String>) -> Client {
+        Client { net: crate::catalog::agent_with(Duration::from_secs(20)), server: server(), key }
+    }
+
+    pub fn call(&self, path: &str, body: &Value) -> Result<Value, Trouble> {
         let said = |t: &str| Trouble::Said(t.to_string());
         if self.server.is_empty() {
             return Err(said("Friends isn't switched on yet. It's coming in an update."));
@@ -188,6 +218,7 @@ impl Client {
         match (status, value["error"].as_str()) {
             (200, None) if value.is_object() => Ok(value),
             (401, Some(_)) => Err(Trouble::Unknown),
+            (409, Some("Friends is off for this account.")) => Err(Trouble::Off),
             (_, Some(e)) => Err(said(e)),
             _ => Err(said("The friends server isn't working right now. Try again later.")),
         }
@@ -199,8 +230,8 @@ impl Client {
         Ok(Report::Fresh { circle, said })
     }
 
-    fn join(&mut self, name: &str) -> Result<Report, Trouble> {
-        self.key = None;
+    fn join(&mut self, name: &str, account: Option<String>) -> Result<Report, Trouble> {
+        self.key = account;
         let v = self.call("join", &json!({ "name": name }))?;
         let key = v["key"].as_str().filter(|k| k.len() == 64).map(str::to_string);
         let key = key.ok_or(Trouble::Said("The friends server sent an answer I couldn't read.".into()))?;

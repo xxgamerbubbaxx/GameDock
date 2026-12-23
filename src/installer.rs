@@ -39,6 +39,8 @@ pub struct Plan {
     pub skipped: usize,
     pub project: String,
     pub known: Known,
+    /// Other mods this one can't run without.
+    pub needs: Vec<String>,
     /// The download, when GameDock fetched it itself. Deleted together with the plan.
     pub _download: Option<Staging>,
     pub _staging: Option<Staging>,
@@ -119,6 +121,7 @@ fn look(data: &Path, file: &Path, target: &Target, site: Option<&'static str>) -
         return Err("That archive is empty.".into());
     }
     let (root, files) = match target {
+        Target::GameFolder { dir: root, roots, loose, loose_dir } if roots.contains(&"Stalker2") => (root.clone(), layout_stalker(&dir, &found, root, roots, loose, loose_dir, &title)?),
         Target::GameFolder { dir: root, .. } if is_package(&found) => (root.clone(), layout_package(&dir, &found, root, &title)?),
         Target::GameFolder { dir: root, roots, loose, loose_dir } => (root.clone(), layout_game(&dir, &found, root, roots, loose, loose_dir)?),
         Target::DropIn { dir: root, ext: allowed, marker, strict_names, .. } => {
@@ -134,7 +137,31 @@ fn finish(name: String, origin: Origin, scan: Scan, root: PathBuf, files: Vec<(P
     let rels = || files.iter().map(|(_, rel)| rel);
     let replaces = rels().filter(|r| root.join(r).exists()).cloned().collect();
     let programs = rels().filter(|r| ["exe", "bat", "cmd", "ps1", "vbs", "js", "msi", "scr", "com", "lnk"].contains(&extension(r).as_str())).cloned().collect();
-    Plan { name, origin, scan, root, files, replaces, programs, skipped, project: String::new(), known: Known::default(), _download: None, _staging: staging }
+    Plan { name, origin, scan, root, files, replaces, programs, skipped, project: String::new(), known: Known::default(), needs: vec![], _download: None, _staging: staging }
+}
+
+/// STALKER 2 loads every pak below its ~mods folder. Mods made with the official kit come with a
+/// deep folder of their own, which their makers say to keep, and sometimes with console files.
+#[allow(clippy::too_many_arguments)]
+fn layout_stalker(staging: &Path, found: &[PathBuf], game: &Path, roots: &[&str], loose: &[&str], loose_dir: &str, title: &str) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let has = |f: &Path, names: &[&str]| f.components().any(|c| names.iter().any(|n| c.as_os_str().eq_ignore_ascii_case(n)));
+    if found.iter().any(|f| has(f, &["LogicMods", "ue4ss"])) {
+        return Err("This mod needs UE4SS, which GameDock can't set up for STALKER 2. Follow the steps on the mod's page.".into());
+    }
+    let (console, here): (Vec<PathBuf>, Vec<PathBuf>) = found.iter().cloned().partition(|f| has(f, &["PS5", "XSX", "XB1"]));
+    let paks: Vec<&PathBuf> = here.iter().filter(|f| loose.contains(&extension(f).as_str())).collect();
+    if paks.is_empty() && !console.is_empty() {
+        return Err("That file is for PlayStation or Xbox consoles. Pick the one for Windows, or get the mod from the Steam Workshop.".into());
+    }
+    if !here.iter().any(|f| has(f, &["NewContent", "OverrideContent"])) {
+        return layout_game(staging, &here, game, roots, loose, loose_dir);
+    }
+    let place = |f: &Path| {
+        let deep = Path::new(loose_dir).join(f);
+        // Games often can't open paths longer than this.
+        if game.join(&deep).as_os_str().len() < 245 { deep } else { Path::new(loose_dir).join(title).join(f.file_name().unwrap_or_default()) }
+    };
+    Ok(paks.into_iter().map(|f| (staging.join(f), place(f))).collect())
 }
 
 /// Thunderstore mods always carry these two files at the top.
@@ -746,6 +773,24 @@ mod tests {
     }
     impl Drop for Lab {
         fn drop(&mut self) { let _ = fs::remove_dir_all(&self.dir); }
+    }
+
+    #[test]
+    fn stalker_mods_land_where_the_game_looks() {
+        let list = |l: &[&str]| l.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let lay_in = |game: &str, l: &[&str]| layout_stalker(Path::new("s"), &list(l), Path::new(game), &["Stalker2"], &["pak", "ucas", "utoc", "sig"], r"Stalker2\Content\Paks\~mods", "Mod").map(|v| v.into_iter().map(|f| f.1).collect::<Vec<_>>());
+        let lay = |l: &[&str]| lay_in("g", l);
+        let mods = |n: &str| Path::new(r"Stalker2\Content\Paks\~mods").join(n);
+        assert!(lay(&["R/PS5/NewContent/PS5/Stalker2/Mods/I/Content/Paks/PS5/a.pak"]).unwrap_err().contains("consoles"));
+        assert!(lay(&["LogicMods/a.pak"]).unwrap_err().contains("UE4SS"));
+        // Made with the official kit: the Windows files keep their folders, the rest stays out.
+        let kit = ["M/Windows/NewContent/Windows/Manifest.txt", "M/Windows/NewContent/Windows/Stalker2/Mods/M/Content/Paks/Windows/a.pak", "M/Windows/NewContent/Windows/Stalker2/Mods/M/Content/Paks/Windows/a.ucas", "M/XSX/NewContent/XSX/a.pak"];
+        assert_eq!(lay(&kit).unwrap(), [mods(kit[1]), mods(kit[2])]);
+        assert_eq!(lay_in(&"g".repeat(150), &kit).unwrap(), [mods("Mod/a.pak"), mods("Mod/a.ucas")], "very long paths are shortened");
+        assert_eq!(lay(&["Mod_P.pak", "Mod_P.ucas", "readme.txt"]).unwrap(), [mods("Mod_P.pak"), mods("Mod_P.ucas")]);
+        assert_eq!(lay(&["~mods/Mod_P.pak"]).unwrap(), [mods("Mod_P.pak")]);
+        assert_eq!(lay(&["My Mod/Stalker2/Content/Paks/~mods/Mod_P.pak"]).unwrap(), [mods("Mod_P.pak")]);
+        assert!(lay(&["Fast/Mod_P.pak", "Slow/Mod_P.pak"]).is_err(), "two versions to choose from");
     }
 
     #[test]

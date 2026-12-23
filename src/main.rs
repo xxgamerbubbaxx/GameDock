@@ -1,11 +1,12 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod account;
 mod app;
 mod catalog;
 mod core;
 mod fps;
-mod discord;
 mod free;
+mod freely;
 mod friends;
 mod graphics;
 mod identify;
