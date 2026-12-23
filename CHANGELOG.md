@@ -2,6 +2,11 @@
 
 GameDock shows these under Settings, and once after each update. Newest first.
 
+## 0.8.0
+- Use GameDock on more than one PC: add a PC with a code, and your friends, favorites, theme and plugins are the same on both. No email or password.
+- Mods without a login: every game page now lists mods you can get without signing in anywhere, from the Steam Workshop, the official ModHub, Thunderstore, GameBanana and the makers' own GitHub pages.
+- STALKER 2 support: mods from the Steam Workshop, Mod DB and mod.io without another login, and save backups.
+
 ## 0.7.0
 - Save backups: GameDock copies your saves before it installs a mod, and one click puts them back. You can also back up yourself on a game's new Saves tab.
 - Switch a mod off without removing it, and on again when you want it back.
