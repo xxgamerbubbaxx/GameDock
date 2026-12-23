@@ -1,0 +1,49 @@
+# Builds GameDock for trying out. Publishes nothing: it can only read this repository.
+name: Test build
+
+on:
+  push:
+    branches: [test]
+    paths: [.github/workflows/test.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Reuse libraries from last time
+        continue-on-error: true
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: libraries-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: libraries-${{ runner.os }}-
+
+      - name: Test and build
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          mkdir out
+          cargo test --release
+          cargo build --release
+          cp target/release/gamedock.exe out/GameDock.exe
+          cargo build --release --features dev
+          cp target/release/gamedock.exe "out/GameDock Dev.exe"
+          if grep -qai 'webview2loader\.dll' out/*.exe; then echo "::error::GameDock needs WebView2Loader.dll"; exit 1; fi
+          sha256sum out/*.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gamedock-test
+          path: out
+          retention-days: 7
