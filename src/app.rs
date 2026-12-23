@@ -226,6 +226,8 @@ enum Act {
     NoPhoto,
     PhotoDark(u8),
     ShowAds(bool),
+    /// Opens the last refused link in the person's own browser, or forgets it.
+    Outside(bool),
     LoadFree,
     #[cfg(feature = "dev")]
     Release,
@@ -313,6 +315,8 @@ pub struct App {
     minutes: Vec<String>,
     web: Option<Web>,
     web_url: String,
+    /// The last link that led to a site GameDock doesn't open: its name and address.
+    outside: Option<(String, String)>,
     /// News per game with the time it arrived. None while it is on its way.
     news: HashMap<String, Option<(u64, News)>>,
     /// Extra mod sites found for a game. Asked once each time GameDock runs.
@@ -422,6 +426,7 @@ impl App {
             minutes: vec![],
             web: None,
             web_url: String::new(),
+            outside: None,
             news: HashMap::new(),
             sites: HashMap::new(),
             free: None,
@@ -683,6 +688,10 @@ impl App {
     fn web_news(&mut self, ctx: &Context, event: web::Event) {
         match event {
             web::Event::Moved(url) => {
+                // The page also reports itself again after a refused link.
+                if url != self.web_url {
+                    self.outside = None;
+                }
                 if catalog::page_name(&url).is_some() {
                     self.web_url = url;
                 }
@@ -692,10 +701,12 @@ impl App {
                     w.go(&url);
                 }
             }
-            web::Event::Blocked(what) if what == "nxm" => {
+            web::Event::Blocked(what, _) if what == "nxm" => {
                 self.say(ctx, "That button is for other mod managers. Press Manual download instead.", accent_color());
             }
-            web::Event::Blocked(what) => self.say(ctx, format!("GameDock blocked {what}. It only opens trusted mod and news sites."), dim_color()),
+            web::Event::Blocked(what, Some(url)) => self.outside = Some((what, url)),
+            web::Event::Blocked(what, None) => self.say(ctx, format!("GameDock doesn't open {what} links."), dim_color()),
+            web::Event::Refused(what) => self.say(ctx, format!("GameDock stopped a download from {what}, because that site isn't on the trusted list."), BAD),
             web::Event::Started { url, progress } => self.downloading.push((url, progress)),
             web::Event::Fetch { url, name, site } => {
                 let progress = Progress::new(&name);
@@ -1115,6 +1126,7 @@ impl App {
             self.downloading.clear();
         }
         self.view = view;
+        self.outside = None;
         self.pad_home = None;
         self.asked_page = 0.0;
         if let View::Plugin(id) = &self.view {
@@ -1430,8 +1442,17 @@ impl App {
                     Err(e) => self.say(ctx, format!("Couldn't open Steam. {e}"), BAD),
                 }
             }
+            Act::Outside(go) => {
+                if let Some((_, url)) = self.outside.take().filter(|_| go) {
+                    if let Err(e) = open(&url, "", None) {
+                        self.say(ctx, format!("Couldn't open your browser. {e}"), BAD);
+                    }
+                }
+            }
             Act::ShowAds(on) => {
                 self.change(ctx, |s| s.show_ads = on);
+                // The page engine only reads this when it starts, so start the open site again.
+                self.web = None;
                 self.say(ctx, if on { "Sites show their ads again." } else { "Ads are blocked." }, GOOD);
             }
             Act::PickPlugin => {
@@ -3099,6 +3120,12 @@ impl App {
             if button(ui, icon::REFRESH, "", Kind::Plain).on_hover_text("Reload").clicked() {
                 acts.push(Act::WebReload);
             }
+            if site != "Nexus Mods" && self.downloading.is_empty() {
+                let (label, hint) = if self.saved.show_ads { ("Ads shown", "Block ads on these sites") } else { ("Ads blocked", "Site not working? Click to show its ads and load it again") };
+                if button(ui, icon::BLOCK, label, Kind::Plain).on_hover_text(hint).clicked() {
+                    acts.push(Act::ShowAds(!self.saved.show_ads));
+                }
+            }
             if site == "Steam Workshop" && button(ui, icon::OPEN, "Open in Steam", Kind::Plain).clicked() {
                 acts.push(Act::InSteam(self.web_url.clone()));
             }
@@ -3124,6 +3151,18 @@ impl App {
             ui.label(RichText::new(glyph).font(icons(14.0)).color(color));
             ui.add(Label::new(RichText::new(text).color(color).font(body(13.0))).truncate());
         });
+        if let Some((what, _)) = &self.outside {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icon::OPEN).font(icons(14.0)).color(accent_color()));
+                ui.label(RichText::new(format!("That leads to {}, which GameDock doesn't open. If it was a pop-up, ignore it.", clip_text(what, 40))).font(body(13.0)));
+                if button(ui, "", "Open in my browser", Kind::Plain).clicked() {
+                    acts.push(Act::Outside(true));
+                }
+                if button(ui, "", "Ignore", Kind::Plain).clicked() {
+                    acts.push(Act::Outside(false));
+                }
+            });
+        }
         for (_, p) in &self.downloading {
             download_bar(ui, p);
             ui.add_space(4.0);

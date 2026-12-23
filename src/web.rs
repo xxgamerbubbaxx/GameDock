@@ -20,7 +20,10 @@ pub enum Event {
     Moved(String),
     /// A page wanted a new window; show it in this one.
     Open(String),
-    Blocked(String),
+    /// Where a link led, and the whole address when the person's own browser could open it.
+    Blocked(String, Option<String>),
+    /// A download from a place that isn't trusted.
+    Refused(String),
     /// Downloads are told apart by their address.
     Started { url: String, progress: Progress },
     /// The file, and the trusted site it came from.
@@ -89,6 +92,10 @@ fn short(url: &str) -> String {
     }
 }
 
+fn outside(url: &str) -> Event {
+    Event::Blocked(short(url), crate::catalog::host_of(url).map(|_| url.trim().to_string()))
+}
+
 impl Web {
     pub fn open(window: &impl HasWindowHandle, data: &Path, url: &str, block_ads: bool, tell: impl Fn(Event) + Clone + 'static) -> Result<Web, String> {
         // Nexus gives half the download speed when ads are blocked, so its ads stay.
@@ -109,19 +116,19 @@ impl Web {
             .with_navigation_handler(move |url| {
                 let ok = allowed(&url);
                 if !ok {
-                    nav(Event::Blocked(short(&url)));
+                    nav(outside(&url));
                 }
                 ok
             })
             .with_new_window_req_handler(move |url, _| {
-                new(if allowed(&url) { Event::Open(url) } else { Event::Blocked(short(&url)) });
+                new(if allowed(&url) { Event::Open(url) } else { outside(&url) });
                 NewWindowResponse::Deny
             })
             .with_on_page_load_handler(move |_, url| load(Event::Moved(url)))
             .with_download_started_handler(move |url, path| {
                 begun.take();
                 if site_for(&url).is_none() {
-                    start(Event::Blocked(short(&url)));
+                    start(Event::Refused(short(&url)));
                     return false;
                 }
                 let name = path.file_name().map_or("mod.zip".into(), |n| n.to_string_lossy().into_owned());
@@ -270,5 +277,11 @@ mod tests {
         }
         assert_eq!(short("https://ads.example/a?b"), "ads.example");
         assert_eq!(short("nxm://cyberpunk2077/mods/1"), "nxm");
+        // Only plain web links are ever offered to the person's own browser.
+        let offered = |u: &str| matches!(outside(u), Event::Blocked(_, Some(_)));
+        assert!(offered("https://discord.com/invite/x"));
+        for bad in ["nxm://x", "file:///C:/Windows/System32/calc.exe", "javascript:alert(1)", "ms-settings:", "http://x.io/", "https://user@evil.io/"] {
+            assert!(!offered(bad), "{bad}");
+        }
     }
 }
