@@ -38,6 +38,20 @@ jobs:
             echo "new=yes" >> "$GITHUB_OUTPUT"
           fi
 
+      # Keeps the finished libraries for the next release, because they rarely change. Only GameDock's
+      # own code is then built again. If this doesn't work, everything is built like before.
+      - name: Reuse libraries from last time
+        if: steps.version.outputs.new == 'yes'
+        continue-on-error: true
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: libraries-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: libraries-${{ runner.os }}-
+
       - name: Test and build
         if: steps.version.outputs.new == 'yes'
         env:
