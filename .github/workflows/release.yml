@@ -1,5 +1,6 @@
 # Publishes a new GameDock whenever the version number in Cargo.toml goes up.
-# Everyone who has GameDock is then offered the update inside the app.
+# People who already have GameDock are offered it in the app straight away. It becomes the main
+# download on GitHub a day later (see promote.yml).
 name: Release
 
 on:
@@ -53,8 +54,14 @@ jobs:
         run: |
           mkdir out
           cp target/release/gamedock.exe out/GameDock.exe
+          # Updates replace GameDock.exe alone, so it must never need another file beside it.
+          if grep -qai 'webview2loader\.dll' out/GameDock.exe; then echo "::error::GameDock.exe needs WebView2Loader.dll"; exit 1; fi
           cp README.md out/
           (cd out && 7z a -tzip ../GameDock-windows.zip GameDock.exe README.md)
           # The upload's message becomes the "What's new" text in the app.
           git log -1 --format=%B | grep -vi '^co-authored-by:' > notes.md || true
-          gh release create "$TAG" GameDock-windows.zip --target "$GITHUB_SHA" --title "GameDock ${TAG#v}" --notes-file notes.md
+          # Versions before 0.3.0 only look at the main download, so 0.3.0 itself can't go out early.
+          main=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name || true)
+          early=--prerelease
+          if [ -z "$main" ] || [ "$(printf '%s\n' v0.3.0 "$main" | sort -V | head -n 1)" != v0.3.0 ]; then early=--latest; fi
+          gh release create "$TAG" GameDock-windows.zip "$early" --target "$GITHUB_SHA" --title "GameDock ${TAG#v}" --notes-file notes.md

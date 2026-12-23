@@ -1,0 +1,28 @@
+# New versions reach people who already have GameDock first. A day later this makes them the
+# main download on GitHub. To hold one back, delete its release before then.
+name: Make early updates the main download
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - run: |
+          # Only the newest release counts, so an old one can never become the main download again.
+          newest=$(gh api "repos/$GH_REPO/releases?per_page=30" --jq '[.[] | select(.draft | not)] | sort_by(.published_at) | last | select(.prerelease and (.published_at | fromdateiso8601) < (now - 86400)) | .tag_name')
+          if [ -n "$newest" ]; then
+            gh release edit "$newest" --prerelease=false --latest
+            echo "$newest is now the main download."
+          else
+            echo "Nothing is waiting."
+          fi
