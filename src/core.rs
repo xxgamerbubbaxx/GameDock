@@ -30,6 +30,9 @@ pub struct Game {
     pub icon: Option<PathBuf>,
 }
 
+/// What this copy calls itself. The developer's copy can sit beside the public one.
+pub const APP: &str = if cfg!(feature = "dev") { "GameDock Dev" } else { "GameDock" };
+
 pub fn env_path(name: &str) -> PathBuf {
     PathBuf::from(std::env::var_os(name).unwrap_or_default())
 }
@@ -64,6 +67,15 @@ pub struct State {
     pub mods: Vec<InstalledMod>,
     /// Proves to the friends server that this is the same person. None while friends is off.
     pub friends_key: Option<String>,
+    /// Ids of the plugins that are switched on.
+    pub plugins: Vec<String>,
+    /// The Christmas theme comes on by itself, unless someone switched it off.
+    pub no_christmas: bool,
+    /// The version whose patch notes were last shown.
+    pub seen_version: String,
+    /// 0 to 100: how much the background photo is darkened. None when there is no photo.
+    pub photo_dark: Option<u8>,
+    pub show_ads: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -217,6 +229,34 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// CHANGELOG.md as (version, lines), newest first.
+pub fn patch_notes() -> Vec<(&'static str, Vec<&'static str>)> {
+    let mut out: Vec<(&str, Vec<&str>)> = Vec::new();
+    for line in include_str!("../CHANGELOG.md").lines().map(str::trim) {
+        if let Some(version) = line.strip_prefix("## ") {
+            out.push((version, vec![]));
+        } else if let (Some(text), Some(last)) = (line.strip_prefix("- "), out.last_mut()) {
+            last.1.push(text);
+        }
+    }
+    out
+}
+
+/// Month and day on this PC's own calendar.
+pub fn month_and_day() -> (u16, u16) {
+    #[cfg(feature = "shots")]
+    if let Some(d) = std::env::var("GAMEDOCK_DATE").ok().and_then(|d| d.parse::<u16>().ok()) {
+        return (d / 100, d % 100);
+    }
+    let mut t = unsafe { std::mem::zeroed() };
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    (t.wMonth, t.wDay)
+}
+
+pub fn is_christmas((month, day): (u16, u16)) -> bool {
+    month == 12 && day <= 26
+}
+
 /// Letters and digits only, for comparing names from different places.
 pub fn normalize(name: &str) -> String {
     name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
@@ -310,6 +350,16 @@ mod tests {
         assert_eq!(size_text(66_826_221_133), "62.2 GB");
         assert_eq!(ago(now() - 86_400), "1 day ago");
         assert_eq!(count_text(21_316_474), "21.3M");
+        for (date, on) in [((11, 30), false), ((12, 1), true), ((12, 26), true), ((12, 27), false), ((1, 1), false)] {
+            assert_eq!(is_christmas(date), on, "{date:?}");
+        }
+    }
+
+    #[test]
+    fn this_version_has_patch_notes() {
+        let notes = patch_notes();
+        assert_eq!(notes[0].0, env!("CARGO_PKG_VERSION"), "write the notes for this version in CHANGELOG.md");
+        assert!(notes.iter().all(|n| !n.1.is_empty()) && notes.last().unwrap().0 == "0.1.0");
     }
 
     #[test]

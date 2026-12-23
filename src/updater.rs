@@ -21,8 +21,15 @@ const LIMIT: u64 = 200_000_000;
 pub struct Update {
     pub version: String,
     pub notes: String,
-    url: String,
+    from: From,
     sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum From {
+    Web(String),
+    /// A build that waits on this PC, for the person who makes GameDock.
+    Dev(PathBuf),
 }
 
 pub fn current() -> String {
@@ -33,8 +40,38 @@ pub fn current() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-/// The newer version on GitHub, or None when this one is up to date.
-pub fn check(net: &ureq::Agent) -> Result<Option<Update>, String> {
+/// Where unpublished builds wait on the developer's PC. The public app never looks here.
+fn dev_folder(data: &Path) -> PathBuf {
+    data.join("dev")
+}
+
+/// An unpublished build that differs from the running one. Never older than it.
+fn dev_build(folder: &Path, mine: &str, now: &str) -> Option<Update> {
+    let about: Value = serde_json::from_str(fs::read_to_string(folder.join("build.json")).ok()?.trim_start_matches('\u{feff}')).ok()?;
+    let version = about["version"].as_str()?;
+    let sha256 = about["sha256"].as_str()?.to_lowercase();
+    if numbers(version)? < numbers(now)? || sha256 == mine || !folder.join(PROGRAM).is_file() {
+        return None;
+    }
+    let notes = about["notes"].as_str().unwrap_or("").into();
+    Some(Update { version: format!("{version} (developer build)"), notes, from: From::Dev(folder.into()), sha256 })
+}
+
+fn hash_of(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The newer version, or None when this one is up to date.
+pub fn check(net: &ureq::Agent, data: &Path) -> Result<Option<Update>, String> {
+    if cfg!(feature = "dev") {
+        // A published version would turn this into the public app, so only builds from this PC count.
+        let mine = std::env::current_exe().and_then(fs::read).map(|b| hash_of(&b)).unwrap_or_default();
+        return Ok(dev_build(&dev_folder(data), &mine, &current()));
+    }
+    check_web(net)
+}
+
+fn check_web(net: &ureq::Agent) -> Result<Option<Update>, String> {
     let text = net
         .get(RELEASES)
         .header("Accept", "application/vnd.github+json")
@@ -65,7 +102,7 @@ fn newer(release: &Value, now: &str) -> Option<Update> {
     Some(Update {
         version,
         notes: release["body"].as_str().unwrap_or("").replace('\r', "").trim().chars().take(1500).collect(),
-        url: url.into(),
+        from: From::Web(url.into()),
         sha256: sha256.to_lowercase(),
     })
 }
@@ -80,10 +117,26 @@ fn numbers(version: &str) -> Option<[u64; 3]> {
 /// Downloads and swaps in the new version. Returns the program to start.
 pub fn install(update: &Update) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("Couldn't find GameDock's own file: {e}"))?;
+    let url = match &update.from {
+        From::Web(url) => url,
+        From::Dev(folder) => {
+            let program = fs::read(folder.join(PROGRAM)).map_err(|e| format!("Couldn't read the developer build: {e}"))?;
+            if hash_of(&program) != update.sha256 || !program.starts_with(b"MZ") {
+                return Err("The developer build isn't complete. Nothing was changed.".into());
+            }
+            // Builds made on this PC need this file beside them. Published ones have it inside.
+            let (helper, place) = (folder.join("WebView2Loader.dll"), exe.with_file_name("WebView2Loader.dll"));
+            if helper.is_file() && !place.exists() {
+                fs::copy(&helper, &place).map_err(|e| format!("Couldn't put a needed file beside GameDock: {e}"))?;
+            }
+            swap(&exe, &program)?;
+            return Ok(exe);
+        }
+    };
     // The usual time limit is too short for a big file on a slow connection.
     let net = crate::catalog::agent_with(Duration::from_secs(15 * 60));
     let bytes = net
-        .get(&update.url)
+        .get(url)
         .call()
         .and_then(|mut r| r.body_mut().with_config().limit(LIMIT).read_to_vec())
         .map_err(|_| "The update didn't finish downloading. Nothing was changed. Try again.".to_string())?;
@@ -93,8 +146,7 @@ pub fn install(update: &Update) -> Result<PathBuf, String> {
 }
 
 fn unpack(zip: &[u8], sha256: &str) -> Result<Vec<u8>, String> {
-    let hash: String = Sha256::digest(zip).iter().map(|b| format!("{b:02x}")).collect();
-    if hash != sha256 {
+    if hash_of(zip) != sha256 {
         return Err("The update was damaged on the way, so I didn't install it. Try again.".into());
     }
     let bad = "The update doesn't contain a working GameDock, so I didn't install it.";
@@ -199,6 +251,22 @@ mod tests {
         assert_eq!(newest(&list, "0.3.0").unwrap().version, "0.10.0");
         assert_eq!(newest(&list, "0.10.0"), None);
         assert_eq!(newest(&[], "0.3.0"), None);
+    }
+
+    #[test]
+    fn developer_builds_need_the_folder_and_a_newer_build() {
+        let dir = std::env::temp_dir().join(format!("gamedock-dev-{}", std::process::id()));
+        assert!(dev_build(&dir, "", "0.6.0").is_none(), "nobody else has the folder");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(PROGRAM), "MZ new").unwrap();
+        let hash = hash_of(b"MZ new");
+        fs::write(dir.join("build.json"), json!({ "version": "0.6.0", "notes": "Hi", "sha256": hash }).to_string()).unwrap();
+        let found = dev_build(&dir, "other", "0.6.0").unwrap();
+        assert_eq!((found.version.as_str(), found.notes.as_str()), ("0.6.0 (developer build)", "Hi"));
+        assert!(dev_build(&dir, "other", "0.5.0").is_some());
+        assert!(dev_build(&dir, &hash, "0.6.0").is_none(), "already running it");
+        assert!(dev_build(&dir, "other", "0.7.0").is_none(), "older");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

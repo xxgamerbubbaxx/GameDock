@@ -3,7 +3,7 @@
 //! Order matters here: the record is saved before the first file is copied, and originals are
 //! backed up before they are replaced. If the PC loses power halfway, Remove still works.
 
-use crate::catalog::{Origin, Target, origin_of};
+use crate::catalog::{Origin, SITES, Target, origin_of};
 use crate::core::*;
 use crate::scanner::file_name;
 use sha2::{Digest, Sha256};
@@ -49,7 +49,8 @@ pub struct Staging(pub PathBuf);
 impl Plan {
     /// Nothing here needs a second look, so one click is enough.
     pub fn is_plain(&self) -> bool {
-        matches!(self.origin, Origin::Trusted(_)) && self.scan == Scan::Clean && self.programs.is_empty()
+        let known = |name: &str| SITES.iter().any(|s| s.name == name && !s.ask_first);
+        matches!(self.origin, Origin::Trusted(site) if known(site)) && self.scan == Scan::Clean && self.programs.is_empty()
     }
 }
 impl Drop for Staging {
@@ -105,6 +106,7 @@ pub fn prepare(data: &Path, file: &Path, target: &Target, site: Option<&'static 
         return Err("That archive is empty.".into());
     }
     let (root, files) = match target {
+        Target::GameFolder { dir: root, .. } if is_package(&found) => (root.clone(), layout_package(&dir, &found, root, &title)?),
         Target::GameFolder { dir: root, roots, loose, loose_dir } => (root.clone(), layout_game(&dir, &found, root, roots, loose, loose_dir)?),
         Target::DropIn { dir: root, ext: allowed, marker, strict_names, .. } => {
             (root.clone(), layout_drop(file, &dir, &found, allowed, *marker, *strict_names)?)
@@ -120,6 +122,39 @@ fn finish(name: String, origin: Origin, scan: Scan, root: PathBuf, files: Vec<(P
     let replaces = rels().filter(|r| root.join(r).exists()).cloned().collect();
     let programs = rels().filter(|r| ["exe", "bat", "cmd", "ps1", "vbs", "js", "msi", "scr", "com", "lnk"].contains(&extension(r).as_str())).cloned().collect();
     Plan { name, origin, scan, root, files, replaces, programs, skipped, project: String::new(), _download: None, _staging: staging }
+}
+
+/// Thunderstore mods always carry these two files at the top.
+fn is_package(found: &[PathBuf]) -> bool {
+    ["manifest.json", "icon.png"].iter().all(|n| found.iter().any(|f| f.as_os_str().eq_ignore_ascii_case(n)))
+}
+
+/// Thunderstore mods load through BepInEx, which gives every mod a folder of its own.
+fn layout_package(staging: &Path, found: &[PathBuf], game: &Path, name: &str) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    // The loader itself: one folder whose contents go next to the game.
+    if let Some(pack) = found.iter().find(|f| f.components().count() == 2 && f.file_name().is_some_and(|n| n.eq_ignore_ascii_case("winhttp.dll"))).and_then(|f| f.parent()) {
+        return Ok(found.iter().filter_map(|f| Some((staging.join(f), f.strip_prefix(pack).ok()?.to_path_buf()))).collect());
+    }
+    if !game.join("BepInEx").is_dir() {
+        return Err("This mod needs BepInEx. Install BepInExPack for this game from Thunderstore first, then try again.".into());
+    }
+    let own: String = name.chars().map(|c| if c.is_alphanumeric() || " -_.".contains(c) { c } else { '_' }).collect();
+    let own = own.trim_matches([' ', '.']).to_string();
+    let place = |f: &Path| -> Option<PathBuf> {
+        let rest: PathBuf = f.components().skip(1).collect();
+        if f.components().count() == 1 {
+            let about = ["manifest.json", "icon.png", "readme.md", "changelog.md", "license", "license.md", "license.txt"];
+            return (!about.iter().any(|a| f.as_os_str().eq_ignore_ascii_case(a))).then(|| Path::new(r"BepInEx\plugins").join(&own).join(f));
+        }
+        Some(match first(f).to_lowercase().as_str() {
+            "bepinex" => f.to_path_buf(),
+            "config" => Path::new(r"BepInEx\config").join(rest),
+            part @ ("plugins" | "patchers" | "monomod" | "core") => Path::new("BepInEx").join(part).join(&own).join(rest),
+            _ => Path::new(r"BepInEx\plugins").join(&own).join(f),
+        })
+    };
+    let out: Vec<(PathBuf, PathBuf)> = found.iter().filter_map(|f| Some((staging.join(f), place(f)?))).collect();
+    if out.is_empty() { Err("That mod has no files to install. It may only be a list of other mods.".into()) } else { Ok(out) }
 }
 
 /// Works out where files from an archive belong in the game folder.
@@ -702,12 +737,36 @@ mod tests {
     }
 
     #[test]
+    fn thunderstore_mods_go_where_bepinex_looks() {
+        let lab = Lab::new("bep");
+        let before = lab.snapshot();
+        let any = Target::GameFolder { dir: lab.dir.join("game"), roots: &[], loose: &[], loose_dir: "" };
+        let about = [("manifest.json", "{}"), ("icon.png", "x"), ("README.md", "x")];
+        let files = |more: &[(&'static str, &'static str)]| about.iter().chain(more).copied().collect::<Vec<_>>();
+        let coat = lab.zip("Sam-Coat-1.0.0.zip", &files(&[("Coat.dll", "a"), ("plugins/extra/b.txt", "b"), ("config/coat.cfg", "c")]));
+        assert!(lab.put(&coat, &any).unwrap_err().contains("BepInExPack"));
+        lab.put(&lab.zip("BepInExPack.zip", &files(&[("BepInExPack/winhttp.dll", "w"), ("BepInExPack/BepInEx/core/x.dll", "x")])), &any).unwrap();
+        lab.put(&coat, &any).unwrap();
+        for f in ["winhttp.dll", r"BepInEx\core\x.dll", r"BepInEx\plugins\Sam-Coat-1.0.0\Coat.dll", r"BepInEx\plugins\Sam-Coat-1.0.0\extra\b.txt", r"BepInEx\config\coat.cfg"] {
+            assert!(lab.dir.join("game").join(f).is_file(), "{f}");
+        }
+        assert!(!lab.dir.join(r"game\manifest.json").exists() && !lab.dir.join(r"game\README.md").exists());
+        assert!(lab.put(&lab.zip("list.zip", &files(&[])), &any).is_err());
+        remove(&lab.data(), &lab.state, &lab.id(1), None).unwrap();
+        remove(&lab.data(), &lab.state, &lab.id(0), None).unwrap();
+        assert_eq!(lab.snapshot(), before);
+    }
+
+    #[test]
     fn one_click_stops_for_anything_unusual() {
         let lab = Lab::new("plain");
         let z = lab.zip("m.zip", &[("r6/a.reds", "x")]);
         let mut plan = prepare(&lab.data(), &z, &lab.cyberpunk(), Some("Nexus Mods")).unwrap();
         plan.scan = Scan::Clean;
         assert!(plan.is_plain());
+        plan.origin = Origin::Trusted("GameBanana");
+        assert!(!plan.is_plain(), "sites we know less about always ask");
+        plan.origin = Origin::Trusted("Nexus Mods");
         plan.scan = Scan::Skipped("x".into());
         assert!(!plan.is_plain());
         let mut plan = prepare(&lab.data(), &z, &lab.cyberpunk(), None).unwrap();

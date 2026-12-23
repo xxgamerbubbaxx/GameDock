@@ -350,7 +350,6 @@ mod tests {
         let make = "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:L); $s.TargetPath=$env:T; $s.Save()";
         let ok = std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", make]).env("L", &link).env("T", &exe).status().unwrap();
         assert!(ok.success());
-        // Windows may answer with the long form of a shortened folder name, so compare the files themselves.
         let Target::Program(found) = target_of(&link) else { panic!("the shortcut wasn't followed") };
         assert_eq!(fs::canonicalize(found).unwrap(), fs::canonicalize(&exe).unwrap());
         assert_eq!(target_of(&lab.join("missing.lnk")), Target::Unknown);

@@ -2,6 +2,8 @@
 
 use crate::catalog::{self, Origin, Page, Profile, Search, Sort};
 use crate::core::*;
+use crate::fps::{self, Quality, Screen};
+use crate::free::{self, Free, Get};
 use crate::graphics::{self, Preset};
 use crate::identify::{self, Found, Match};
 use crate::news::{self, Feeds, News};
@@ -9,7 +11,9 @@ use crate::friends::{self, Ask, Circle, Person, Report, code_text};
 use crate::installer::{self, Plan, Scan, Staging};
 use crate::look::{self, *};
 use crate::pictures::{Pictures, Source};
+use crate::plugins::{self, Item, Plugin};
 use crate::scanner::{self, file_name};
+use crate::setup;
 use crate::system::{self, Load, Pc};
 use crate::updater::{self, Update};
 use crate::web::{self, Web};
@@ -27,6 +31,10 @@ enum View {
     Friends,
     System,
     Settings,
+    Plugins,
+    Plugin(String),
+    Notes,
+    Free,
     /// A mod site, opened from this game's page if there is one.
     Web(Option<String>),
 }
@@ -84,6 +92,10 @@ enum Dialog {
     Surprise(String),
     /// Name, artwork and match of a game added by hand.
     Edit(Edit),
+    AddPlugin(PathBuf, Box<Plugin>),
+    DropPlugin(String, String),
+    /// Shown once after an update.
+    WhatsNew,
 }
 
 struct Edit {
@@ -111,11 +123,17 @@ enum Msg {
     Friends(Report),
     Web(web::Event),
     News(String, News),
+    Sites(String, Vec<(String, String)>),
+    Free(free::List),
     Inspected { path: PathBuf, fresh: bool, found: Found },
     Matches(u64, Result<Vec<Match>, String>),
     PickedCover(Option<PathBuf>),
     PickedRoot(Option<PathBuf>),
     Played(String),
+    PickedPlugin(Option<PathBuf>),
+    /// How dark the new background photo should be. None when nothing was picked.
+    Photo(Option<Result<u8, String>>),
+    Plugins(plugins::Report),
     Graphics(Result<String, String>),
     Finished(Result<String, String>),
 }
@@ -154,6 +172,8 @@ enum Act {
     InSteam(String),
     Run(PathBuf, &'static str),
     ForgetSites,
+    SetUp,
+    DesktopLink,
     LoadNews(String),
     EditGame(String),
     FindMatch,
@@ -162,6 +182,18 @@ enum Act {
     NoCover,
     PickRoot,
     SaveEdit,
+    PickPlugin,
+    AddPlugin(PathBuf),
+    DropPlugin(String),
+    Toggle(String),
+    PluginClick(String, String),
+    PluginHelp,
+    PickPhoto,
+    NoPhoto,
+    PhotoDark(u8),
+    ShowAds(bool),
+    LoadFree,
+    GetFree(Get),
     Preset(String, Option<Preset>),
 }
 
@@ -206,6 +238,17 @@ pub struct App {
     friends_busy: bool,
     my_name: String,
     their_code: String,
+    /// Runs from the folder the installer uses.
+    installed: bool,
+    /// What someone picked for the FPS estimate. None until the screen's own size is known.
+    screen: Option<Screen>,
+    quality: Quality,
+    upscale: bool,
+    plugins: Vec<Plugin>,
+    plug: Sender<plugins::Ask>,
+    /// What each plugin's page shows, and when it was last asked for.
+    pages: HashMap<String, Result<Vec<Item>, String>>,
+    asked_page: f64,
     /// Games added by hand, for the play time clock.
     timed: Arc<Mutex<Vec<friends::Playable>>>,
     /// Minutes that arrived while an install was busy with the saved state.
@@ -214,6 +257,13 @@ pub struct App {
     web_url: String,
     /// News per game with the time it arrived. None while it is on its way.
     news: HashMap<String, Option<(u64, News)>>,
+    /// Extra mod sites found for a game. Asked once each time GameDock runs.
+    sites: HashMap<String, Vec<(String, String)>>,
+    /// Free games with the time they were looked up, and whether they are being looked up.
+    free: Option<(u64, free::List)>,
+    free_busy: bool,
+    /// Where a site was opened from, when that wasn't a game's page.
+    web_from: View,
     feeds: Arc<Feeds>,
     pc: Pc,
     load: Arc<Mutex<Load>>,
@@ -233,9 +283,13 @@ impl App {
             let _ = tell.send(Msg::Friends(r));
             wake.request_repaint();
         });
+        let (tell, wake) = (send.clone(), cc.egui_ctx.clone());
+        let plug = plugins::start(data.clone(), move |r| {
+            let _ = tell.send(Msg::Plugins(r));
+            wake.request_repaint();
+        });
         let mut app = App {
             pictures: Pictures::new(&cc.egui_ctx, &data),
-            data,
             saved: state.clone(),
             state: Arc::new(Mutex::new(state)),
             games: vec![],
@@ -261,6 +315,7 @@ impl App {
             update: None,
             checking: false,
             lock: Some(lock),
+            data: data.clone(),
             ask,
             circle: None,
             trouble: None,
@@ -268,11 +323,23 @@ impl App {
             friends_busy: false,
             my_name: String::new(),
             their_code: String::new(),
+            installed: setup::is_installed(),
+            screen: None,
+            quality: Quality::High,
+            upscale: false,
+            plugins: plugins::list(&data),
+            plug,
+            pages: HashMap::new(),
+            asked_page: 0.0,
             timed: Default::default(),
             minutes: vec![],
             web: None,
             web_url: String::new(),
             news: HashMap::new(),
+            sites: HashMap::new(),
+            free: None,
+            free_busy: false,
+            web_from: View::Mods,
             feeds: Default::default(),
             pc: Pc::read(),
             load: system::watch(),
@@ -289,6 +356,15 @@ impl App {
             let _ = tell.send(Msg::Played(id));
             wake.request_repaint();
         });
+        app.use_plugins(&cc.egui_ctx);
+        let version = env!("CARGO_PKG_VERSION");
+        if app.saved.seen_version != version {
+            // Someone new has nothing to catch up on.
+            if app.data.join("state.json").is_file() && app.toast.as_ref().is_none_or(|t| t.1 != BAD) {
+                app.dialog = Some(Dialog::WhatsNew);
+            }
+            app.change(&cc.egui_ctx, |s| s.seen_version = version.into());
+        }
         // Games added before GameDock could recognise them, or while offline.
         for m in app.saved.manual.iter().filter(|m| !m.checked) {
             app.inspect(&cc.egui_ctx, m.path.clone(), false);
@@ -322,8 +398,8 @@ impl App {
             return;
         }
         self.checking = true;
-        let net = self.net.clone();
-        self.background(ctx, move || Msg::Checked { asked, result: updater::check(&net) });
+        let (net, data) = (self.net.clone(), self.data.clone());
+        self.background(ctx, move || Msg::Checked { asked, result: updater::check(&net, &data) });
     }
 
     fn say(&mut self, ctx: &Context, text: impl Into<String>, color: Color32) {
@@ -478,9 +554,9 @@ impl App {
                 }
             }
             web::Event::Blocked(what) if what == "nxm" => {
-                self.say(ctx, "That button is for other mod managers. Press Manual download instead.", ACCENT);
+                self.say(ctx, "That button is for other mod managers. Press Manual download instead.", accent_color());
             }
-            web::Event::Blocked(what) => self.say(ctx, format!("GameDock blocked {what}. It only opens trusted mod and news sites."), DIM),
+            web::Event::Blocked(what) => self.say(ctx, format!("GameDock blocked {what}. It only opens trusted mod and news sites."), dim_color()),
             web::Event::Started(name) => self.downloading = Some(name),
             web::Event::Fetch { url, name, site } => {
                 self.downloading = Some(name.clone());
@@ -589,6 +665,18 @@ impl App {
                 }
                 Msg::Friends(r) => self.friends_news(ctx, r),
                 Msg::Web(e) => self.web_news(ctx, e),
+                Msg::Free(list) => {
+                    self.free_busy = false;
+                    self.free = Some((now(), list));
+                }
+                Msg::Sites(id, list) => {
+                    if self.view == View::Game(id.clone()) {
+                        if let Some(b) = &mut self.browser {
+                            b.profile.links.extend(list.iter().cloned());
+                        }
+                    }
+                    self.sites.insert(id, list);
+                }
                 Msg::Inspected { path, fresh, found } => {
                     let id = ManualGame { path, ..Default::default() }.id();
                     let (sure, name) = (found.sure.is_some(), found.name.clone());
@@ -640,6 +728,28 @@ impl App {
                         None => {}
                     }
                 }
+                Msg::Plugins(r) => self.plugin_news(ctx, r),
+                Msg::Photo(result) => {
+                    self.picking = false;
+                    match result {
+                        Some(Ok(dark)) => {
+                            self.pictures.forget("photo");
+                            self.change(ctx, |s| s.photo_dark = Some(dark));
+                            self.say(ctx, "That's your new background.", GOOD);
+                        }
+                        Some(Err(e)) => self.say(ctx, e, BAD),
+                        None => {}
+                    }
+                }
+                Msg::PickedPlugin(file) => {
+                    self.picking = false;
+                    if let Some(f) = file {
+                        match plugins::open_zip(&f) {
+                            Ok(p) => self.dialog = Some(Dialog::AddPlugin(f, Box::new(p))),
+                            Err(e) => self.say(ctx, e, BAD),
+                        }
+                    }
+                }
                 Msg::Played(id) => self.minutes.push(id),
                 Msg::News(id, n) => {
                     self.news.insert(id, Some((now(), n)));
@@ -658,6 +768,7 @@ impl App {
                         b.loading = false;
                     }
                     self.news.retain(|_, n| n.is_some());
+                    self.free_busy = false;
                     self.say(ctx, "Something went wrong inside GameDock. Please try that again.", BAD);
                 }
                 Msg::PickedGame(None) | Msg::PickedMod(_, None) => self.picking = false,
@@ -665,7 +776,7 @@ impl App {
                     self.picking = false;
                     let name = clean_name(&path.file_stem().unwrap_or_default().to_string_lossy());
                     if self.saved.manual.iter().any(|m| m.path == path) {
-                        self.say(ctx, format!("{name} is already in your library."), DIM);
+                        self.say(ctx, format!("{name} is already in your library."), dim_color());
                         continue;
                     }
                     self.change(ctx, |s| s.manual.push(ManualGame { name: name.clone(), path: path.clone(), ..Default::default() }));
@@ -729,7 +840,55 @@ impl App {
         });
     }
 
+    /// Christmas joins in by itself in December, but never replaces a theme someone picked.
+    fn is_on(&self, p: &Plugin) -> bool {
+        if p.id != plugins::CHRISTMAS {
+            return self.saved.plugins.contains(&p.id);
+        }
+        let other = self.plugins.iter().any(|o| o.theme.is_some() && self.saved.plugins.contains(&o.id));
+        is_christmas(month_and_day()) && !self.saved.no_christmas && !other
+    }
+
+    fn festive(&self) -> bool {
+        self.plugins.iter().any(|p| p.id == plugins::CHRISTMAS && self.is_on(p))
+    }
+
+    /// Applies the theme that is on and starts or stops scripts to match the switches.
+    fn use_plugins(&mut self, ctx: &Context) {
+        let on: Vec<Plugin> = self.plugins.iter().filter(|p| self.is_on(p)).cloned().collect();
+        look::use_theme(ctx, on.iter().find_map(|p| p.theme.as_ref()));
+        self.pages.retain(|id, _| on.iter().any(|p| p.id == *id));
+        let _ = self.plug.send(plugins::Ask::Use(on));
+    }
+
+    fn plugin_news(&mut self, ctx: &Context, report: plugins::Report) {
+        match report {
+            plugins::Report::Page(id, page) => {
+                self.pages.insert(id, page);
+            }
+            plugins::Report::Say { from, text, alert } => {
+                self.say(ctx, format!("{from}: {text}"), if alert { accent_color() } else { GOOD });
+                if alert {
+                    unsafe { windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(0x40) };
+                    ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Informational));
+                }
+            }
+            plugins::Report::Play(id) => self.act(ctx, Act::Play(id)),
+        }
+    }
+
     fn share_games(&self) {
+        let entry = |g: &Game| plugins::Entry {
+            id: g.id.clone(),
+            name: g.name.clone(),
+            store: g.store.clone(),
+            minutes: g.minutes,
+            played: g.last_played,
+            size: g.size,
+            favorite: self.saved.favorites.contains(&g.id),
+        };
+        let shown = self.games.iter().filter(|g| self.matches(g, &Filter::All)).map(entry).collect();
+        let _ = self.plug.send(plugins::Ask::Library(shown, friends::playables(&self.games, &self.saved.hidden)));
         let mine: Vec<Game> = self.games.iter().filter(|g| g.id.starts_with("manual:")).cloned().collect();
         *self.timed.lock().unwrap_or_else(|e| e.into_inner()) = friends::playables(&mine, &[]);
         let _ = self.ask.send(Ask::Games(friends::playables(&self.games, &self.saved.hidden)));
@@ -746,6 +905,10 @@ impl App {
             (self.web, self.downloading) = (None, None);
         }
         self.view = view;
+        self.asked_page = 0.0;
+        if let View::Plugin(id) = &self.view {
+            self.pages.remove(id);
+        }
         if self.view == View::Friends && self.saved.friends_key.is_some() {
             let _ = self.ask.send(Ask::CheckIn);
         }
@@ -763,6 +926,20 @@ impl App {
                 typed_at: None,
                 asked_at: 0.0,
             });
+            if !blocked {
+                let id = if let View::Game(id) = &self.view { id.clone() } else { return };
+                match self.sites.get(&id) {
+                    Some(list) => {
+                        if let Some(b) = &mut self.browser {
+                            b.profile.links.extend(list.iter().cloned());
+                        }
+                    }
+                    None => {
+                        let (net, name) = (self.net.clone(), self.game(&id).map(|g| g.name.clone()).unwrap_or_default());
+                        self.background(ctx, move || Msg::Sites(id, catalog::more_sites(&net, &name)));
+                    }
+                }
+            }
             // Coming back from an article should land on the news again.
             self.tab = if from_news || blocked { Tab::News } else { Tab::Browse };
             self.search(ctx, false);
@@ -795,7 +972,10 @@ impl App {
                     Err(e) => self.say(ctx, format!("Couldn't start {}. {e}", g.name), BAD),
                 }
             }
-            Act::Favorite(id) => self.change(ctx, |s| toggle(&mut s.favorites, &id)),
+            Act::Favorite(id) => {
+                self.change(ctx, |s| toggle(&mut s.favorites, &id));
+                self.share_games();
+            }
             Act::Hide(id) => {
                 self.change(ctx, |s| toggle(&mut s.hidden, &id));
                 self.share_games();
@@ -815,6 +995,7 @@ impl App {
             Act::Link(url) => {
                 if catalog::page_name(&url).is_some() {
                     let game = if let View::Game(id) = &self.view { Some(id.clone()) } else { None };
+                    self.web_from = if self.view == View::Free { View::Free } else { View::Mods };
                     self.web_url = url;
                     self.show(ctx, View::Web(game));
                 }
@@ -899,7 +1080,7 @@ impl App {
                 let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
                 match surprise(&list, &before, now(), seed) {
                     Some(id) => self.dialog = Some(Dialog::Surprise(id)),
-                    None => self.say(ctx, "There are no games to pick from yet.", DIM),
+                    None => self.say(ctx, "There are no games to pick from yet.", dim_color()),
                 }
             }
             Act::Run(program, args) => {
@@ -921,7 +1102,108 @@ impl App {
                     e.app = m.map(|m| m.app);
                 }
             }
-            Act::PickCover | Act::PickRoot if self.picking => {}
+            Act::PickCover | Act::PickRoot | Act::PickPlugin | Act::PickPhoto if self.picking => {}
+            Act::PickPhoto => {
+                self.picking = true;
+                let to = self.data.join("background.jpg");
+                self.background(ctx, move || {
+                    let ask = rfd::FileDialog::new().set_title("Choose a background photo").add_filter("Pictures", &["jpg", "jpeg", "png", "webp"]);
+                    Msg::Photo(ask.pick_file().map(|f| look::prepare_photo(&f, &to)))
+                });
+            }
+            Act::NoPhoto => {
+                self.change(ctx, |s| s.photo_dark = None);
+                self.pictures.forget("photo");
+                let _ = std::fs::remove_file(self.data.join("background.jpg"));
+            }
+            Act::PhotoDark(dark) => self.change(ctx, |s| s.photo_dark = Some(dark)),
+            Act::LoadFree => {
+                if !self.free_busy {
+                    self.free_busy = true;
+                    let net = self.net.clone();
+                    self.background(ctx, move || Msg::Free(free::load(&net)));
+                }
+            }
+            Act::GetFree(get) => {
+                let steam = winreg::RegKey::predef(winreg::enums::HKEY_CLASSES_ROOT).open_subkey("steam").is_ok();
+                let link = match get {
+                    Get::SteamInstall(app) if steam => format!("steam://install/{app}"),
+                    Get::SteamPage(app) if steam => format!("steam://store/{app}"),
+                    Get::SteamInstall(app) | Get::SteamPage(app) => return self.act(ctx, Act::Link(format!("https://store.steampowered.com/app/{app}/"))),
+                    Get::Page(url) => return self.act(ctx, Act::Link(url)),
+                    Get::Wait => return,
+                };
+                match open(&link, "", None) {
+                    Ok(()) => self.say(ctx, "Steam takes it from here.", GOOD),
+                    Err(e) => self.say(ctx, format!("Couldn't open Steam. {e}"), BAD),
+                }
+            }
+            Act::ShowAds(on) => {
+                self.change(ctx, |s| s.show_ads = on);
+                self.say(ctx, if on { "Sites show their ads again." } else { "Ads are blocked." }, GOOD);
+            }
+            Act::PickPlugin => {
+                self.picking = true;
+                self.background(ctx, || {
+                    let ask = rfd::FileDialog::new().set_title("Choose the plugin's .zip file").set_directory(env_path("USERPROFILE").join("Downloads"));
+                    Msg::PickedPlugin(ask.add_filter("Plugins", &["zip"]).pick_file())
+                });
+            }
+            Act::AddPlugin(file) => {
+                self.dialog = None;
+                match plugins::install(&self.data, &file) {
+                    Ok(p) => {
+                        self.plugins = plugins::list(&self.data);
+                        // Off first, so a newer version of a running plugin really starts over.
+                        self.change(ctx, |s| s.plugins.retain(|x| *x != p.id));
+                        self.use_plugins(ctx);
+                        self.act(ctx, Act::Toggle(p.id));
+                        self.say(ctx, format!("{} is added and switched on.", p.name), GOOD);
+                    }
+                    Err(e) => self.say(ctx, e, BAD),
+                }
+            }
+            Act::DropPlugin(id) => {
+                self.dialog = None;
+                let Some(p) = self.plugins.iter().find(|p| p.id == id).cloned() else { return };
+                self.change(ctx, |s| s.plugins.retain(|x| *x != id));
+                self.use_plugins(ctx);
+                match plugins::remove(&self.data, &p) {
+                    Ok(()) => self.say(ctx, format!("{} is removed.", p.name), GOOD),
+                    Err(e) => self.say(ctx, e, BAD),
+                }
+                self.plugins = plugins::list(&self.data);
+            }
+            Act::Toggle(id) => {
+                let Some(p) = self.plugins.iter().find(|p| p.id == id).cloned() else { return };
+                if id == plugins::CHRISTMAS {
+                    let on = self.is_on(&p);
+                    let themes: Vec<String> = self.plugins.iter().filter(|o| o.theme.is_some()).map(|o| o.id.clone()).collect();
+                    self.change(ctx, |s| {
+                        s.no_christmas = on;
+                        if !on {
+                            s.plugins.retain(|x| !themes.contains(x));
+                        }
+                    });
+                    return self.use_plugins(ctx);
+                }
+                // One theme at a time.
+                let themes: Vec<String> = self.plugins.iter().filter(|o| p.theme.is_some() && o.theme.is_some() && o.id != id).map(|o| o.id.clone()).collect();
+                self.change(ctx, |s| {
+                    s.plugins.retain(|x| !themes.contains(x));
+                    toggle(&mut s.plugins, &id);
+                });
+                self.use_plugins(ctx);
+                self.share_games();
+            }
+            Act::PluginClick(id, action) => {
+                let _ = self.plug.send(plugins::Ask::Click(id, action));
+            }
+            Act::PluginHelp => {
+                if let Err(e) = open("https://github.com/xxgamerbubbaxx/GameDock/tree/main/plugins", "", None) {
+                    self.say(ctx, format!("Couldn't open your browser. {e}"), BAD);
+                }
+            }
             Act::PickRoot => {
                 self.picking = true;
                 self.background(ctx, || Msg::PickedRoot(rfd::FileDialog::new().set_title("Choose the game's own folder").pick_folder()));
@@ -990,9 +1272,18 @@ impl App {
                     Msg::Graphics(work())
                 });
             }
+            Act::SetUp => {
+                self.busy = Some("Installing GameDock".into());
+                // The installed copy then takes over, the same way as after an update.
+                self.background(ctx, || Msg::Updated(setup::install(true, true)));
+            }
+            Act::DesktopLink => match setup::add_desktop_link() {
+                Ok(()) => self.say(ctx, "The shortcut is on your desktop.", GOOD),
+                Err(e) => self.say(ctx, e, BAD),
+            },
             Act::ForgetSites => {
-                let folder = self.data.join("web");
-                match std::fs::remove_dir_all(&folder) {
+                let gone = web::FOLDERS.iter().map(|f| std::fs::remove_dir_all(self.data.join(f))).find(|r| !matches!(r, Err(e) if e.kind() == std::io::ErrorKind::NotFound) && r.is_err()).unwrap_or(Ok(()));
+                match gone {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                         self.say(ctx, "The mod sites are still closing. Wait a few seconds and press it again.", BAD);
                     }
@@ -1035,26 +1326,26 @@ impl App {
 
     fn me_card(&self, ui: &mut Ui, acts: &mut Vec<Act>) {
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
-        ui.painter().rect(rect, 8.0, if resp.hovered() { RAISED } else { CARD }, Stroke::new(1.0, LINE), StrokeKind::Inside);
+        ui.painter().rect(rect, 8.0, if resp.hovered() { raised_color() } else { card_color() }, Stroke::new(1.0, line_color()), StrokeKind::Inside);
         let spot = pos2(rect.left() + 28.0, rect.center().y);
-        ui.painter().circle_filled(spot, 15.0, RAISED);
+        ui.painter().circle_filled(spot, 15.0, raised_color());
         let (name, about, color) = match &self.circle {
             Some(c) if self.trouble.is_some() => (c.name.clone(), "Can't reach friends".to_string(), BAD),
-            Some(c) if c.hidden => (c.name.clone(), "Appearing offline".into(), DIM),
+            Some(c) if c.hidden => (c.name.clone(), "Appearing offline".into(), dim_color()),
             Some(c) => match c.friends.iter().filter(|p| p.online).count() {
                 0 => (c.name.clone(), "Online".into(), GOOD),
                 n => (c.name.clone(), format!("{} online", plural(n, "friend")), GOOD),
             },
-            None if self.saved.friends_key.is_some() => ("Friends".into(), "Connecting".into(), DIM),
-            None => ("Friends".into(), "Not turned on".into(), DIM),
+            None if self.saved.friends_key.is_some() => ("Friends".into(), "Connecting".into(), dim_color()),
+            None => ("Friends".into(), "Not turned on".into(), dim_color()),
         };
         match self.circle.as_ref().and_then(|c| c.name.chars().find(|c| c.is_alphanumeric())) {
-            Some(letter) => ui.painter().text(spot, Align2::CENTER_CENTER, letter.to_uppercase(), bold(15.0), ACCENT),
-            None => ui.painter().text(spot, Align2::CENTER_CENTER, icon::PERSON, icons(14.0), DIM),
+            Some(letter) => ui.painter().text(spot, Align2::CENTER_CENTER, letter.to_uppercase(), bold(15.0), accent_color()),
+            None => ui.painter().text(spot, Align2::CENTER_CENTER, icon::PERSON, icons(14.0), dim_color()),
         };
         let room = rect.width() - 60.0;
-        let name = clipped(ui.painter(), &name, bold(13.5), INK, room, 1);
-        ui.painter().galley(pos2(rect.left() + 52.0, rect.top() + 8.0), name, INK);
+        let name = clipped(ui.painter(), &name, bold(13.5), ink_color(), room, 1);
+        ui.painter().galley(pos2(rect.left() + 52.0, rect.top() + 8.0), name, ink_color());
         let about = clipped(ui.painter(), &about, body(12.0), color, room, 1);
         ui.painter().galley(pos2(rect.left() + 52.0, rect.top() + 26.0), about, color);
         focus_ring(ui, &resp, rect);
@@ -1068,9 +1359,9 @@ impl App {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
-            ui.painter().rect_filled(r, 7.0, FIRE);
+            ui.painter().rect_filled(r, 7.0, fire_color());
             ui.painter().text(r.center(), Align2::CENTER_CENTER, icon::PLAY, icons(14.0), Color32::WHITE);
-            ui.label(RichText::new("GAMEDOCK").font(title(21.0)));
+            ui.label(RichText::new(APP.to_uppercase()).font(title(if APP.len() > 8 { 18.0 } else { 21.0 })));
         });
         ui.add_space(14.0);
         let on_library = self.view == View::Library;
@@ -1078,13 +1369,13 @@ impl App {
         let mut row = |ui: &mut Ui, glyph: &str, label: &str, on: bool, act: Act| {
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
             if on || resp.hovered() {
-                ui.painter().rect_filled(rect, 6.0, if on { RAISED } else { CARD });
+                ui.painter().rect_filled(rect, 6.0, if on { raised_color() } else { card_color() });
             }
             focus_ring(ui, &resp, rect);
             let y = rect.center().y;
-            ui.painter().text(pos2(rect.left() + 10.0, y), Align2::LEFT_CENTER, glyph, icons(15.0), if on { ACCENT } else { DIM });
-            let text = clipped(ui.painter(), label, if on { bold(14.0) } else { body(14.0) }, INK, rect.width() - 42.0, 1);
-            ui.painter().galley(pos2(rect.left() + 36.0, y - text.size().y / 2.0), text, INK);
+            ui.painter().text(pos2(rect.left() + 10.0, y), Align2::LEFT_CENTER, glyph, icons(15.0), if on { accent_color() } else { dim_color() });
+            let text = clipped(ui.painter(), label, if on { bold(14.0) } else { body(14.0) }, ink_color(), rect.width() - 42.0, 1);
+            ui.painter().galley(pos2(rect.left() + 36.0, y - text.size().y / 2.0), text, ink_color());
             let name = label.to_string();
             resp.widget_info(move || WidgetInfo::labeled(Role::Button, true, &name));
             if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
@@ -1094,9 +1385,9 @@ impl App {
         let head = |ui: &mut Ui, text: &str| {
             ui.add_space(9.0);
             let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-            ui.painter().rect_filled(line, 0.0, LINE);
+            ui.painter().rect_filled(line, 0.0, line_color());
             ui.add_space(7.0);
-            ui.label(RichText::new(text).color(DIM).font(bold(11.5)));
+            ui.label(RichText::new(text).color(dim_color()).font(bold(11.5)));
         };
         ui.spacing_mut().item_spacing.y = 2.0;
         let lib = |f: &Filter| on_library && self.filter == *f;
@@ -1118,7 +1409,15 @@ impl App {
         if shown(&Filter::Hidden) > 0 || self.filter == Filter::Hidden {
             pick(ui, icon::HIDE, "Hidden", Filter::Hidden);
         }
+        let mine: Vec<&Plugin> = self.plugins.iter().filter(|p| p.has_script() && self.saved.plugins.contains(&p.id)).collect();
+        if !mine.is_empty() {
+            head(ui, "PLUGINS");
+            for p in mine {
+                row(ui, icon::PLUGIN, &p.name, self.view == View::Plugin(p.id.clone()), Act::Show(View::Plugin(p.id.clone())));
+            }
+        }
         head(ui, "UTILITIES");
+        row(ui, icon::GIFT, "Free games", self.view == View::Free, Act::Show(View::Free));
         row(ui, icon::DICE, "Surprise me", false, Act::Surprise);
         for (name, program, args) in &self.utilities {
             row(ui, icon::APP, name, false, Act::Run(program.clone(), args));
@@ -1142,16 +1441,20 @@ impl App {
             let tabs = [
                 (icon::LIBRARY, "Library", on_library, View::Library), (icon::MODS, "Mods", on_mods, View::Mods),
                 (icon::FRIENDS, &friends, self.view == View::Friends, View::Friends), (icon::CHART, "System", self.view == View::System, View::System),
-                (icon::SETTINGS, "Settings", self.view == View::Settings, View::Settings),
+                (icon::PLUGIN, "Plugins", matches!(self.view, View::Plugins | View::Plugin(_)), View::Plugins),
+                (icon::SETTINGS, "Settings", matches!(self.view, View::Settings | View::Notes), View::Settings),
             ];
+            let narrow = ui.available_width() < 700.0;
             for (glyph, label, on, to) in tabs {
-                let text = ui.painter().layout_no_wrap(label.into(), bold(13.5), if on { INK } else { DIM });
-                let (rect, resp) = ui.allocate_exact_size(vec2(text.size().x + 42.0, 34.0), Sense::click());
+                let hide = narrow && !on;
+                let text = ui.painter().layout_no_wrap(if hide { String::new() } else { label.into() }, bold(13.5), if on { ink_color() } else { dim_color() });
+                let (rect, resp) = ui.allocate_exact_size(vec2(if hide { 37.0 } else { text.size().x + 42.0 }, 34.0), Sense::click());
+                let resp = if hide { resp.on_hover_text(label) } else { resp };
                 if on || resp.hovered() {
-                    ui.painter().rect_filled(rect, 6.0, if on { RAISED } else { CARD });
+                    ui.painter().rect_filled(rect, 6.0, if on { raised_color() } else { card_color() });
                 }
-                ui.painter().text(pos2(rect.left() + 11.0, rect.center().y), Align2::LEFT_CENTER, glyph, icons(14.5), if on { ACCENT } else { DIM });
-                ui.painter().galley(pos2(rect.left() + 32.0, rect.center().y - text.size().y / 2.0), text, INK);
+                ui.painter().text(pos2(rect.left() + 11.0, rect.center().y), Align2::LEFT_CENTER, glyph, icons(14.5), if on { accent_color() } else { dim_color() });
+                ui.painter().galley(pos2(rect.left() + 32.0, rect.center().y - text.size().y / 2.0), text, ink_color());
                 focus_ring(ui, &resp, rect);
                 let name = label.to_string();
                 resp.widget_info(move || WidgetInfo::labeled(Role::Button, true, &name));
@@ -1183,16 +1486,16 @@ impl App {
     fn status_bar(&self, ui: &mut Ui) {
         ui.horizontal_centered(|ui| {
             let (glyph, color, text) = match () {
-                _ if self.scanning => (icon::REFRESH, ACCENT, "Looking for your games".to_string()),
+                _ if self.scanning => (icon::REFRESH, accent_color(), "Looking for your games".to_string()),
                 _ => (icon::DONE, GOOD, format!("Library up to date  ·  {} found", plural(self.games.len(), "game"))),
             };
             ui.label(RichText::new(glyph).font(icons(12.0)).color(color));
-            ui.label(RichText::new(text).color(DIM).font(body(12.5)));
+            ui.label(RichText::new(text).color(dim_color()).font(body(12.5)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let memory = self.load.lock().unwrap_or_else(|e| e.into_inner()).memory_total;
-                let parts = [self.pc.cpu.clone(), system::short_gpu(&self.pc.gpu).into(), format!("{} RAM", system::memory_text(memory)), format!("GameDock {}", updater::current())];
+                let parts = [self.pc.cpu.clone(), system::short_gpu(&self.pc.gpu).into(), format!("{} RAM", system::memory_text(memory)), format!("{APP} {}", updater::current())];
                 let text = parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("  ·  ");
-                ui.add(Label::new(RichText::new(text).color(DIM).font(body(12.5))).truncate());
+                ui.add(Label::new(RichText::new(text).color(dim_color()).font(body(12.5))).truncate());
             });
         });
     }
@@ -1205,22 +1508,22 @@ impl App {
             ui.label(RichText::new("Your PC").font(title(26.0)));
             ui.add_space(4.0);
             let card = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
-                Frame::new().fill(CARD).stroke(Stroke::new(1.0, LINE)).corner_radius(8.0).inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| {
+                Frame::new().fill(card_color()).stroke(Stroke::new(1.0, line_color())).corner_radius(8.0).inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     add(ui);
                 });
             };
             card(ui, &mut |ui| {
                 let used = l.memory_used as f32 / l.memory_total.max(1) as f32 * 100.0;
-                meter(ui, "Processor", &format!("{:.0}% busy", l.cpu), l.cpu);
+                meter(ui, "Processor", &format!("{:.0}% busy", l.cpu), l.cpu, true);
                 ui.add_space(6.0);
-                meter(ui, "Memory", &format!("{:.1} of {} in use", gb(l.memory_used), system::memory_text(l.memory_total)), used);
+                meter(ui, "Memory", &format!("{:.1} of {} in use", gb(l.memory_used), system::memory_text(l.memory_total)), used, true);
                 ui.add_space(6.0);
                 let gpu = if self.pc.gpu_memory > 0 { format!("{} with {} of its own memory", self.pc.gpu, system::memory_text(self.pc.gpu_memory)) } else { self.pc.gpu.clone() };
                 for (what, value) in [("Processor", &self.pc.cpu), ("Graphics", &gpu), ("Windows", &self.pc.windows)] {
                     if !value.is_empty() {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(what).color(DIM));
+                            ui.label(RichText::new(what).color(dim_color()));
                             ui.add(Label::new(value.as_str()).truncate());
                         });
                     }
@@ -1234,7 +1537,7 @@ impl App {
                         ui.add_space(6.0);
                     }
                     let used = (d.total - d.free.min(d.total)) as f32 / d.total as f32 * 100.0;
-                    meter(ui, &format!("Drive {}", d.name), &format!("{} free of {}", size_text(d.free), size_text(d.total)), used);
+                    meter(ui, &format!("Drive {}", d.name), &format!("{} free of {}", size_text(d.free), size_text(d.total)), used, true);
                 }
             });
             let mut big: Vec<Game> = self.games.iter().filter(|g| g.size > 0).cloned().collect();
@@ -1247,11 +1550,11 @@ impl App {
                     for g in big.iter().take(8) {
                         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
                         let y = rect.center().y;
-                        let name = clipped(ui.painter(), &g.name, body(14.0), if resp.hovered() { ACCENT } else { INK }, rect.width() * 0.45, 1);
-                        ui.painter().galley(pos2(rect.left(), y - name.size().y / 2.0), name, INK);
+                        let name = clipped(ui.painter(), &g.name, body(14.0), if resp.hovered() { accent_color() } else { ink_color() }, rect.width() * 0.45, 1);
+                        ui.painter().galley(pos2(rect.left(), y - name.size().y / 2.0), name, ink_color());
                         let bar = Rect::from_min_max(pos2(rect.left() + rect.width() * 0.48, y - 4.0), pos2(rect.right() - 80.0, y + 4.0));
-                        ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * g.size as f32 / top, 8.0)), 4.0, ACCENT);
-                        ui.painter().text(pos2(rect.right(), y), Align2::RIGHT_CENTER, size_text(g.size), body(13.0), DIM);
+                        ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * g.size as f32 / top, 8.0)), 4.0, accent_color());
+                        ui.painter().text(pos2(rect.right(), y), Align2::RIGHT_CENTER, size_text(g.size), body(13.0), dim_color());
                         focus_ring(ui, &resp, rect);
                         let label = g.name.clone();
                         resp.widget_info(move || WidgetInfo::labeled(Role::Button, true, &label));
@@ -1265,20 +1568,312 @@ impl App {
         });
     }
 
+    fn free_page(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
+        if self.free.as_ref().is_none_or(|f| now() > f.0 + 30 * 60) && !self.free_busy {
+            acts.push(Act::LoadFree);
+        }
+        let list = self.free.as_ref().map(|f| f.1.clone());
+        ScrollArea::vertical().id_salt("free").auto_shrink(false).show(ui, |ui| {
+            ui.set_max_width(ui.available_width() - 4.0);
+            ui.label(RichText::new("Free games").font(title(26.0)));
+            ui.add(Label::new(RichText::new("Straight from the stores' own lists. You get each game from its store, with your own account.").color(dim_color())).wrap());
+            let Some(list) = list else {
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| ui.add(Spinner::new().size(26.0).color(accent_color())));
+                return;
+            };
+            for m in &list.missing {
+                note(ui, icon::WARNING, BAD, m);
+            }
+            if !list.missing.is_empty() && button(ui, icon::REFRESH, "Try again", Kind::Plain).clicked() {
+                acts.push(Act::LoadFree);
+            }
+            for (head, about, games) in [
+                ("Free right now", "Normally these cost money. Get them in time and they're yours to keep.", &list.now),
+                ("Coming up", "Free soon.", &list.soon),
+                ("Always free", "Popular free-to-play games on Steam. Some sell extras inside the game.", &list.always),
+            ] {
+                if games.is_empty() {
+                    continue;
+                }
+                ui.add_space(12.0);
+                ui.label(RichText::new(head).font(title(20.0)));
+                ui.label(RichText::new(about).color(dim_color()).font(body(13.0)));
+                let (gap, room) = (16.0, ui.available_width());
+                let columns = ((room + gap) / (208.0 + gap)).floor().max(1.0);
+                let width = (room - gap * (columns - 1.0)) / columns;
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(gap, 14.0);
+                    for row in games.chunks(columns as usize) {
+                        ui.horizontal(|ui| {
+                            for f in row {
+                                self.free_card(ui, f, width, acts);
+                            }
+                        });
+                    }
+                });
+            }
+            ui.add_space(20.0);
+        });
+    }
+
+    fn free_card(&mut self, ui: &mut Ui, f: &Free, width: f32, acts: &mut Vec<Act>) {
+        let art_height = (width * 0.467).round();
+        let (rect, _) = ui.allocate_exact_size(vec2(width, art_height + 92.0), Sense::hover());
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        ui.painter().rect(rect, 8.0, card_color(), Stroke::new(1.0, line_color()), StrokeKind::Inside);
+        let art = Rect::from_min_size(rect.min, vec2(width, art_height));
+        let round = CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 };
+        let picture_of = self.pictures.get(&format!("free:{}:{}", f.store, f.title), 640, || {
+            let steam = || f.app.clone().map(|id| Source::Steam { id, file: "header.jpg" });
+            f.picture.clone().map(Source::Web).or_else(steam)
+        });
+        match picture_of {
+            Some(t) => picture(ui, &t, art, round, 0.4),
+            None => {
+                ui.painter().rect_filled(art, round, raised_color());
+                ui.painter().text(art.center(), Align2::CENTER_CENTER, icon::GIFT, icons(art_height * 0.3), dim_color());
+            }
+        }
+        let (x, room) = (rect.left() + 12.0, width - 24.0);
+        let name = clipped(ui.painter(), &f.title, bold(13.5), ink_color(), room, 1);
+        ui.painter().galley(pos2(x, art.bottom() + 9.0), name, ink_color());
+        let when = match (&f.get, f.when) {
+            (_, 0) => String::new(),
+            (Get::Wait, t) => format!("  ·  in {}", free::time_left(t, now())),
+            (_, t) => format!("  ·  {} left", free::time_left(t, now())),
+        };
+        let line = clipped(ui.painter(), &format!("{}{when}", f.store), body(12.0), dim_color(), room, 1);
+        ui.painter().galley(pos2(x, art.bottom() + 28.0), line, dim_color());
+        let spot = Rect::from_min_max(pos2(x, rect.bottom() - 43.0), rect.max - vec2(9.0, 9.0));
+        let mut child = ui.new_child(UiBuilder::new().max_rect(spot).layout(Layout::left_to_right(Align::Center)));
+        let mine = self.games.iter().find(|g| f.app.is_some() && g.steam_id == f.app && g.store == "Steam" || normalize(&g.name) == normalize(&f.title)).map(|g| g.id.clone());
+        match (mine, &f.get) {
+            (Some(id), _) => {
+                if button(&mut child, icon::DONE, "In your library", Kind::Plain).clicked() {
+                    acts.push(Act::Show(View::Game(id)));
+                }
+            }
+            (None, Get::Wait) => {}
+            (None, get) => {
+                if button(&mut child, icon::GIFT, "Get it free", Kind::Primary).clicked() {
+                    acts.push(Act::GetFree(get.clone()));
+                }
+            }
+        }
+    }
+
+    fn notes_page(&self, ui: &mut Ui, acts: &mut Vec<Act>) {
+        if button(ui, icon::BACK, "Settings", Kind::Plain).clicked() {
+            acts.push(Act::Show(View::Settings));
+        }
+        ui.add_space(4.0);
+        ScrollArea::vertical().id_salt("notes").auto_shrink(false).show(ui, |ui| {
+            ui.set_max_width((ui.available_width() - 4.0).min(860.0));
+            ui.label(RichText::new("Patch notes").font(title(26.0)));
+            ui.add_space(4.0);
+            for (version, lines) in patch_notes() {
+                Frame::new().fill(card_color()).stroke(Stroke::new(1.0, line_color())).corner_radius(8.0).inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(version).font(title(20.0)));
+                        if version == env!("CARGO_PKG_VERSION") {
+                            ui.label(RichText::new("You have this one").color(GOOD).font(body(13.0)));
+                        }
+                    });
+                    note_lines(ui, &lines);
+                });
+            }
+            ui.add_space(20.0);
+        });
+    }
+
+    fn plugins_page(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
+        ScrollArea::vertical().id_salt("plugins").auto_shrink(false).show(ui, |ui| {
+            ui.set_max_width((ui.available_width() - 4.0).min(860.0));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Plugins").font(title(26.0)));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, icon::ADD, "Add a plugin", Kind::Primary).clicked() {
+                        acts.push(Act::PickPlugin);
+                    }
+                    if button(ui, icon::OPEN, "Make your own", Kind::Plain).on_hover_text("Opens the guide on GitHub in your browser").clicked() {
+                        acts.push(Act::PluginHelp);
+                    }
+                });
+            });
+            ui.add(Label::new(RichText::new("Extras you can switch on. Plugins can see your library and show their own page. They can't reach your files, the internet or other programs.").color(dim_color())).wrap());
+            for (head, themes) in [("Extras", false), ("Themes", true)] {
+                ui.add_space(10.0);
+                ui.label(RichText::new(head).font(title(20.0)));
+                if themes {
+                    self.photo_card(ui, acts);
+                }
+                let season = is_christmas(month_and_day());
+                for p in self.plugins.iter().filter(|p| p.theme.is_some() == themes && (season || p.id != plugins::CHRISTMAS)) {
+                    let on = self.is_on(p);
+                    Frame::new().fill(card_color()).stroke(Stroke::new(1.0, line_color())).corner_radius(8.0).inner_margin(Margin::symmetric(18, 12)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if let Some(t) = &p.theme {
+                                let (spot, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                                let (bg, accent) = t.colors();
+                                ui.painter().rect(spot, 8.0, bg, Stroke::new(1.0, dim_color()), StrokeKind::Inside);
+                                ui.painter().circle_filled(spot.center(), 8.0, accent);
+                                ui.add_space(6.0);
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if switch(ui, on, &p.name) {
+                                    acts.push(Act::Toggle(p.id.clone()));
+                                }
+                                if on && p.has_script() && button(ui, "", "Open", Kind::Plain).clicked() {
+                                    acts.push(Act::Show(View::Plugin(p.id.clone())));
+                                }
+                                if !p.built_in && button(ui, icon::DELETE, "", Kind::Danger).on_hover_text("Remove this plugin").clicked() {
+                                    acts.push(Act::Ask(Dialog::DropPlugin(p.id.clone(), p.name.clone())));
+                                }
+                                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.add(Label::new(RichText::new(&p.name).font(bold(14.5))).truncate());
+                                    let about = if p.built_in { p.about.clone() } else { format!("{} Made by {}.", p.about, p.author) };
+                                    ui.add(Label::new(RichText::new(about.trim()).color(dim_color()).font(body(13.0))).wrap());
+                                });
+                            });
+                        });
+                    });
+                }
+            }
+            ui.add_space(20.0);
+        });
+    }
+
+    fn photo_card(&self, ui: &mut Ui, acts: &mut Vec<Act>) {
+        Frame::new().fill(card_color()).stroke(Stroke::new(1.0, line_color())).corner_radius(8.0).inner_margin(Margin::symmetric(18, 12)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icon::PICTURE).font(icons(22.0)).color(accent_color()));
+                ui.add_space(8.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.saved.photo_dark.is_some() && button(ui, icon::DELETE, "", Kind::Plain).on_hover_text("Take the photo away").clicked() {
+                        acts.push(Act::NoPhoto);
+                    }
+                    if button(ui, "", if self.saved.photo_dark.is_some() { "Change" } else { "Choose a photo" }, Kind::Plain).clicked() {
+                        acts.push(Act::PickPhoto);
+                    }
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new("Your own background photo").font(bold(14.5)));
+                        ui.add(Label::new(RichText::new("Goes behind any theme. The photo stays on this PC.").color(dim_color()).font(body(13.0))).wrap());
+                    });
+                });
+            });
+            if let Some(now) = self.saved.photo_dark {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Darkness").color(dim_color()));
+                    for (dark, name) in [(55u8, "Light"), (70, "Medium"), (82, "Dark"), (92, "Very dark")] {
+                        // The suggested value can lie between two steps, so mark the nearest.
+                        let near = [55u8, 70, 82, 92].into_iter().min_by_key(|d| d.abs_diff(now)) == Some(dark);
+                        if let Some(d) = choice(ui, if near { dark } else { 0 }, &[(dark, name)]) {
+                            acts.push(Act::PhotoDark(d));
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    fn plugin_page(&mut self, ui: &mut Ui, id: &str, acts: &mut Vec<Act>) {
+        let time = ui.input(|i| i.time);
+        // Asked again every few seconds, so numbers on the page keep moving.
+        if !self.pages.contains_key(id) && self.asked_page == 0.0 || time - self.asked_page > 5.0 {
+            self.asked_page = time.max(0.001);
+            let _ = self.plug.send(plugins::Ask::Page(id.into()));
+        }
+        if button(ui, icon::BACK, "Plugins", Kind::Plain).clicked() {
+            acts.push(Act::Show(View::Plugins));
+        }
+        ui.add_space(4.0);
+        let page = self.pages.get(id).cloned();
+        ScrollArea::vertical().id_salt(("plugin", id)).auto_shrink(false).show(ui, |ui| {
+            ui.set_max_width((ui.available_width() - 4.0).min(860.0));
+            let list = match page {
+                None => {
+                    ui.vertical_centered(|ui| ui.add(Spinner::new().size(26.0).color(accent_color())));
+                    return;
+                }
+                Some(Err(e)) => return note(ui, icon::WARNING, BAD, &format!("This plugin ran into a problem. {e}")),
+                Some(Ok(l)) => l,
+            };
+            let mut i = 0;
+            while i < list.len() {
+                match &list[i] {
+                    Item::Title(t) => {
+                        ui.add_space(if i == 0 { 0.0 } else { 10.0 });
+                        ui.label(RichText::new(t).font(title(22.0)));
+                    }
+                    Item::Text(t) => {
+                        ui.add(Label::new(t).wrap());
+                    }
+                    Item::Meter { label, value, percent } => meter(ui, label, value, *percent, false),
+                    Item::Button { .. } => {
+                        // Buttons that follow each other share a row.
+                        let run = list[i..].iter().take_while(|x| matches!(x, Item::Button { .. })).count();
+                        ui.horizontal_wrapped(|ui| {
+                            for b in &list[i..i + run] {
+                                if let Item::Button { label, action } = b {
+                                    if button(ui, "", label, Kind::Plain).clicked() {
+                                        acts.push(Act::PluginClick(id.into(), action.clone()));
+                                    }
+                                }
+                            }
+                        });
+                        i += run;
+                        continue;
+                    }
+                    Item::Game { id: game, note: text } => {
+                        if let Some(g) = self.game(game).cloned() {
+                            self.plugin_game(ui, &g, text, acts);
+                        }
+                    }
+                }
+                i += 1;
+            }
+            ui.add_space(20.0);
+        });
+    }
+
+    fn plugin_game(&mut self, ui: &mut Ui, g: &Game, text: &str, acts: &mut Vec<Act>) {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::hover());
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        ui.painter().rect(rect, 8.0, card_color(), Stroke::new(1.0, line_color()), StrokeKind::Inside);
+        self.paint_cover(ui, g, Rect::from_min_size(rect.min + vec2(10.0, 6.0), vec2(31.0, 46.0)), 4);
+        let mut child = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(vec2(12.0, 12.0))).layout(Layout::right_to_left(Align::Center)));
+        if button(&mut child, icon::PLAY, "Play", Kind::Plain).clicked() {
+            acts.push(Act::Play(g.id.clone()));
+        }
+        let room = rect.width() - 170.0;
+        let name = clipped(ui.painter(), &g.name, bold(14.5), ink_color(), room, 1);
+        ui.painter().galley(rect.min + vec2(54.0, 10.0), name, ink_color());
+        let text = clipped(ui.painter(), text, body(12.5), dim_color(), room, 1);
+        ui.painter().galley(rect.min + vec2(54.0, 31.0), text, dim_color());
+    }
+
     fn settings_page(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
         ScrollArea::vertical().id_salt("settings").auto_shrink(false).show(ui, |ui| {
             ui.set_max_width((ui.available_width() - 4.0).min(860.0));
             ui.label(RichText::new("Settings").font(title(26.0)));
             ui.add_space(4.0);
             let line = |ui: &mut Ui, name: &str, about: &str, add: &mut dyn FnMut(&mut Ui)| {
-                Frame::new().fill(CARD).stroke(Stroke::new(1.0, LINE)).corner_radius(8.0).inner_margin(Margin::symmetric(18, 12)).show(ui, |ui| {
+                Frame::new().fill(card_color()).stroke(Stroke::new(1.0, line_color())).corner_radius(8.0).inner_margin(Margin::symmetric(18, 12)).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             add(ui);
                             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.label(RichText::new(name).font(bold(14.5)));
-                                ui.add(Label::new(RichText::new(about).color(DIM).font(body(13.0))).wrap());
+                                ui.add(Label::new(RichText::new(about).color(dim_color()).font(body(13.0))).wrap());
                             });
                         });
                     });
@@ -1289,6 +1884,7 @@ impl App {
                 None if self.checking => "Checking for a newer version".into(),
                 None => format!("You have version {}.", updater::current()),
             };
+            let about = if cfg!(feature = "dev") { format!("{about} This is your developer copy. It gets new builds before anyone else.") } else { about };
             line(ui, "Updates", &about, &mut |ui| {
                 if self.update.is_some() {
                     if button(ui, icon::DOWNLOAD, "Update", Kind::Primary).clicked() {
@@ -1296,6 +1892,24 @@ impl App {
                     }
                 } else if button(ui, icon::REFRESH, "Check now", Kind::Plain).clicked() {
                     acts.push(Act::CheckUpdate);
+                }
+            });
+            if !self.installed {
+                line(ui, "Install GameDock", "Puts it in its own folder with a desktop shortcut and a place in the Start menu. Everything you've set up stays.", &mut |ui| {
+                    if button(ui, icon::DOWNLOAD, "Install", Kind::Primary).clicked() {
+                        acts.push(Act::SetUp);
+                    }
+                });
+            } else if !setup::has_desktop_link() {
+                line(ui, "Desktop shortcut", "Opens GameDock from your desktop.", &mut |ui| {
+                    if button(ui, icon::ADD, "Add", Kind::Plain).clicked() {
+                        acts.push(Act::DesktopLink);
+                    }
+                });
+            }
+            line(ui, "Patch notes", "See what changed in each version.", &mut |ui| {
+                if button(ui, icon::NEWS, "Read", Kind::Plain).clicked() {
+                    acts.push(Act::Show(View::Notes));
                 }
             });
             line(ui, "Your library", "Looks through every store again for new or removed games.", &mut |ui| {
@@ -1307,6 +1921,11 @@ impl App {
             line(ui, "Friends", friends, &mut |ui| {
                 if button(ui, icon::FRIENDS, "Open", Kind::Plain).clicked() {
                     acts.push(Act::Show(View::Friends));
+                }
+            });
+            line(ui, "Block ads", "Removes most ads from the sites that open inside GameDock, but not from Nexus Mods, which halves your download speed without them. Turn it off if a site doesn't work, or to support it.", &mut |ui| {
+                if switch(ui, !self.saved.show_ads, "Block ads") {
+                    acts.push(Act::ShowAds(!self.saved.show_ads));
                 }
             });
             line(ui, "Mod sites", "Signs you out of Nexus Mods and the other sites inside GameDock, and clears their cookies.", &mut |ui| {
@@ -1358,7 +1977,7 @@ impl App {
                     _ => "No games found. Install one from a store, or press Add game to pick one yourself.",
                 };
                 ui.add_space(80.0);
-                ui.vertical_centered(|ui| ui.label(RichText::new(text).color(DIM).font(body(16.0))));
+                ui.vertical_centered(|ui| ui.label(RichText::new(text).color(dim_color()).font(body(16.0))));
                 return;
             }
             if want.is_empty() && self.filter == Filter::All {
@@ -1426,19 +2045,19 @@ impl App {
         if let Some(t) = self.cover(g) {
             return picture(ui, &t, rect, radius, 0.5);
         }
-        ui.painter().rect_filled(rect, radius, RAISED);
+        ui.painter().rect_filled(rect, radius, raised_color());
         let art = self.pictures.get(&format!("icon:{}", g.id), 300, || g.icon.clone().map(Source::File));
         let small = rect.width() < 100.0;
         let spot = Rect::from_center_size(rect.center() - vec2(0.0, if small { 0.0 } else { rect.height() * 0.1 }), Vec2::splat(rect.width() * 0.5));
         match art {
             Some(t) => picture(ui, &t, spot, 6, 0.5),
             None => {
-                ui.painter().text(spot.center(), Align2::CENTER_CENTER, icon::GAME, icons(rect.width() * 0.3), DIM);
+                ui.painter().text(spot.center(), Align2::CENTER_CENTER, icon::GAME, icons(rect.width() * 0.3), dim_color());
             }
         }
         if !small {
-            let name = clipped(ui.painter(), &g.name, title(17.0), INK, rect.width() - 24.0, 3);
-            ui.painter().galley(pos2(rect.center().x - name.size().x / 2.0, rect.bottom() - rect.height() * 0.28), name, INK);
+            let name = clipped(ui.painter(), &g.name, title(17.0), ink_color(), rect.width() - 24.0, 3);
+            ui.painter().galley(pos2(rect.center().x - name.size().x / 2.0, rect.bottom() - rect.height() * 0.28), name, ink_color());
         }
     }
 
@@ -1452,17 +2071,17 @@ impl App {
         if let Some(t) = art {
             return picture(ui, &t, rect, round, 0.5);
         }
-        ui.painter().rect_filled(rect, round, RAISED);
+        ui.painter().rect_filled(rect, round, raised_color());
         let small = self.pictures.get(&format!("icon:{}", g.id), 300, || g.icon.clone().map(Source::File));
         let spot = Rect::from_center_size(rect.center() - vec2(0.0, 12.0), Vec2::splat(rect.height() * 0.42));
         match small {
             Some(t) => picture(ui, &t, spot, 6, 0.5),
             None => {
-                ui.painter().text(spot.center(), Align2::CENTER_CENTER, icon::GAME, icons(rect.height() * 0.3), DIM);
+                ui.painter().text(spot.center(), Align2::CENTER_CENTER, icon::GAME, icons(rect.height() * 0.3), dim_color());
             }
         }
-        let name = clipped(ui.painter(), &g.name, title(15.0), INK, rect.width() - 20.0, 1);
-        ui.painter().galley(pos2(rect.center().x - name.size().x / 2.0, rect.bottom() - 28.0), name, INK);
+        let name = clipped(ui.painter(), &g.name, title(15.0), ink_color(), rect.width() - 20.0, 1);
+        ui.painter().galley(pos2(rect.center().x - name.size().x / 2.0, rect.bottom() - 28.0), name, ink_color());
     }
 
     fn card(&mut self, ui: &mut Ui, g: &Game, width: f32, acts: &mut Vec<Act>) {
@@ -1471,26 +2090,26 @@ impl App {
         if !ui.is_rect_visible(rect) {
             return;
         }
-        ui.painter().rect_filled(rect, 8.0, CARD);
+        ui.painter().rect_filled(rect, 8.0, card_color());
         self.paint_wide(ui, g, Rect::from_min_size(rect.min, vec2(width, art_height)));
 
         let play = Rect::from_center_size(pos2(rect.right() - 29.0, rect.bottom() - 29.0), Vec2::splat(34.0));
         let play_resp = ui.interact(play, ui.scope_id().with(("play", &g.id)), Sense::click());
         let over = resp.hovered() || play_resp.hovered() || resp.has_focus() || play_resp.has_focus();
-        let edge = if over { Stroke::new(1.5, ACCENT) } else { Stroke::new(1.0, LINE) };
+        let edge = if over { Stroke::new(1.5, accent_color()) } else { Stroke::new(1.0, line_color()) };
         ui.painter().rect_stroke(rect, 8.0, edge, StrokeKind::Inside);
-        ui.painter().rect(play, 6.0, if play_resp.hovered() { FIRE } else { RAISED }, Stroke::new(1.0, LINE), StrokeKind::Inside);
-        ui.painter().text(play.center(), Align2::CENTER_CENTER, icon::PLAY, icons(13.0), if play_resp.hovered() { Color32::WHITE } else { INK });
+        ui.painter().rect(play, 6.0, if play_resp.hovered() { fire_color() } else { raised_color() }, Stroke::new(1.0, line_color()), StrokeKind::Inside);
+        ui.painter().text(play.center(), Align2::CENTER_CENTER, icon::PLAY, icons(13.0), if play_resp.hovered() { Color32::WHITE } else { ink_color() });
         focus_ring(ui, &play_resp, play);
 
         let left = rect.left() + 12.0;
         let room = play.left() - left - 10.0;
-        let name = clipped(ui.painter(), &g.name.to_uppercase(), bold(13.0), INK, room, 1);
-        ui.painter().galley(pos2(left, rect.bottom() - 48.0), name, INK);
+        let name = clipped(ui.painter(), &g.name.to_uppercase(), bold(13.0), ink_color(), room, 1);
+        ui.painter().galley(pos2(left, rect.bottom() - 48.0), name, ink_color());
         let time = if g.minutes > 0 { short_hours(g.minutes) } else { played_text(g) };
-        ui.painter().text(pos2(left, rect.bottom() - 19.0), Align2::LEFT_CENTER, icon::GAME, icons(12.0), DIM);
-        let line = clipped(ui.painter(), &format!("{}  ·  {time}", g.store), body(12.0), DIM, room - 18.0, 1);
-        ui.painter().galley(pos2(left + 18.0, rect.bottom() - 19.0 - line.size().y / 2.0), line, DIM);
+        ui.painter().text(pos2(left, rect.bottom() - 19.0), Align2::LEFT_CENTER, icon::GAME, icons(12.0), dim_color());
+        let line = clipped(ui.painter(), &format!("{}  ·  {time}", g.store), body(12.0), dim_color(), room - 18.0, 1);
+        ui.painter().galley(pos2(left + 18.0, rect.bottom() - 19.0 - line.size().y / 2.0), line, dim_color());
 
         let (label, play_label) = (g.name.clone(), format!("Play {}", g.name));
         resp.widget_info(move || WidgetInfo::labeled(Role::Button, true, &label));
@@ -1509,14 +2128,14 @@ impl App {
             let steam = || g.steam_id.clone().map(|id| Source::Steam { id, file: "library_hero.jpg" });
             g.hero.clone().map(Source::File).or_else(steam)
         });
-        ui.painter().rect_filled(rect, 10.0, CARD);
-        let edge = Stroke::new(1.0, LINE);
+        ui.painter().rect_filled(rect, 10.0, card_color());
+        let edge = Stroke::new(1.0, line_color());
         if let Some(t) = &hero {
             picture(ui, t, rect, 10, 0.3);
-            let dark = BG.gamma_multiply(0.94);
+            let dark = bg_color().gamma_multiply(0.94);
             let none = Color32::TRANSPARENT;
             let left = Rect::from_min_max(rect.min, pos2(rect.left() + rect.width() * 0.65, rect.bottom()));
-            fade(ui.painter(), left, [BG.gamma_multiply(0.6), none, none, BG.gamma_multiply(0.6)]);
+            fade(ui.painter(), left, [bg_color().gamma_multiply(0.6), none, none, bg_color().gamma_multiply(0.6)]);
             fade(ui.painter(), Rect::from_min_max(pos2(rect.left(), rect.center().y), rect.max), [none, none, dark, dark]);
         }
         ui.painter().rect_stroke(rect, 10.0, edge, StrokeKind::Inside);
@@ -1533,13 +2152,13 @@ impl App {
                 Image::from_texture((t.id(), s)).paint_at(ui, spot);
             }
             None => {
-                let name = clipped(ui.painter(), &g.name.to_uppercase(), title(34.0), INK, rect.width() - 52.0, 2);
-                ui.painter().galley(pos2(area.left(), area.bottom() - name.size().y), name, INK);
+                let name = clipped(ui.painter(), &g.name.to_uppercase(), title(34.0), ink_color(), rect.width() - 52.0, 2);
+                ui.painter().galley(pos2(area.left(), area.bottom() - name.size().y), name, ink_color());
             }
         }
         let facts: Vec<String> =
             [played_text(g), hours_text(g.minutes), size_text(g.size), g.store.clone()].into_iter().filter(|s| !s.is_empty()).collect();
-        ui.painter().text(pos2(rect.left() + 26.0, rect.bottom() - 84.0), Align2::LEFT_CENTER, facts.join("   ·   "), body(13.5), INK);
+        ui.painter().text(pos2(rect.left() + 26.0, rect.bottom() - 84.0), Align2::LEFT_CENTER, facts.join("   ·   "), body(13.5), ink_color());
 
         let bar = Rect::from_min_max(pos2(rect.left() + 26.0, rect.bottom() - 62.0), pos2(rect.right() - 20.0, rect.bottom() - 18.0));
         // A separate child, so these buttons don't move where the next section starts.
@@ -1621,7 +2240,7 @@ impl App {
             match self.tab {
                 Tab::Installed => self.installed(ui, &mine, acts),
                 Tab::Browse => match profile.blocked {
-                    Some(why) => note(ui, icon::SHIELD, ACCENT, why),
+                    Some(why) => note(ui, icon::SHIELD, accent_color(), why),
                     None => self.browse(ui, &profile, acts),
                 },
                 Tab::News => self.news_tab(ui, &g, acts),
@@ -1644,13 +2263,13 @@ impl App {
                     acts.push(Act::LoadNews(g.id.clone()));
                 }
                 ui.add_space(30.0);
-                ui.vertical_centered(|ui| ui.add(Spinner::new().size(26.0).color(ACCENT)));
+                ui.vertical_centered(|ui| ui.add(Spinner::new().size(26.0).color(accent_color())));
                 return;
             }
         };
         let mut part = |ui: &mut Ui, head: &str, about: &str, list: &Result<Vec<news::Item>, String>, none: &str| {
             ui.label(RichText::new(head).font(title(20.0)));
-            ui.label(RichText::new(about).color(DIM).font(body(13.0)));
+            ui.label(RichText::new(about).color(dim_color()).font(body(13.0)));
             match list {
                 Err(e) => {
                     note(ui, icon::WARNING, BAD, e);
@@ -1658,21 +2277,21 @@ impl App {
                         acts.push(Act::LoadNews(g.id.clone()));
                     }
                 }
-                Ok(l) if l.is_empty() => note(ui, icon::NEWS, DIM, none),
+                Ok(l) if l.is_empty() => note(ui, icon::NEWS, dim_color(), none),
                 Ok(l) => {
                     for i in l {
                         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 70.0), Sense::click());
                         if !ui.is_rect_visible(rect) {
                             continue;
                         }
-                        ui.painter().rect(rect, 8.0, if resp.hovered() { RAISED } else { CARD }, Stroke::new(1.0, LINE), StrokeKind::Inside);
-                        let from = ui.painter().layout_no_wrap(format!("{}  ·  {}", i.site, if i.when > 0 { ago(i.when) } else { "recently".into() }), body(12.5), DIM);
+                        ui.painter().rect(rect, 8.0, if resp.hovered() { raised_color() } else { card_color() }, Stroke::new(1.0, line_color()), StrokeKind::Inside);
+                        let from = ui.painter().layout_no_wrap(format!("{}  ·  {}", i.site, if i.when > 0 { ago(i.when) } else { "recently".into() }), body(12.5), dim_color());
                         let (x, room) = (rect.left() + 16.0, rect.width() - 32.0);
-                        ui.painter().galley(pos2(rect.right() - 16.0 - from.size().x, rect.top() + 13.0), from.clone(), DIM);
-                        let head = clipped(ui.painter(), &i.title, bold(14.5), INK, room - from.size().x - 20.0, 1);
-                        ui.painter().galley(pos2(x, rect.top() + 11.0), head, INK);
-                        let text = clipped(ui.painter(), &i.summary, body(13.0), DIM, room, 1);
-                        ui.painter().galley(pos2(x, rect.top() + 39.0), text, DIM);
+                        ui.painter().galley(pos2(rect.right() - 16.0 - from.size().x, rect.top() + 13.0), from.clone(), dim_color());
+                        let head = clipped(ui.painter(), &i.title, bold(14.5), ink_color(), room - from.size().x - 20.0, 1);
+                        ui.painter().galley(pos2(x, rect.top() + 11.0), head, ink_color());
+                        let text = clipped(ui.painter(), &i.summary, body(13.0), dim_color(), room, 1);
+                        ui.painter().galley(pos2(x, rect.top() + 39.0), text, dim_color());
                         focus_ring(ui, &resp, rect);
                         let label = i.title.clone();
                         resp.widget_info(move || WidgetInfo::labeled(Role::Link, true, &label));
@@ -1689,13 +2308,134 @@ impl App {
         part(ui, "Leaks and rumors", about, &n.leaks, "No leaks or rumors in the news right now.");
     }
 
-    fn graphics_tab(&self, ui: &mut Ui, g: &Game, blocked: bool, acts: &mut Vec<Act>) {
+    /// Asks for a resolution and quality, and answers with an FPS estimate and the settings to use.
+    fn best_settings(&mut self, ui: &mut Ui, g: &Game) {
+        let monitor = ui.input(|i| i.viewport().monitor_size).map_or(1080.0, |s| s.y * ui.ctx().pixels_per_point());
+        let own = if monitor >= 2000.0 { Screen::Uhd } else if monitor >= 1300.0 { Screen::Qhd } else { Screen::Hd };
+        let screen = *self.screen.get_or_insert(own);
+        let (gpu, cpu) = (self.pc.gpu.clone(), self.pc.cpu.clone());
+        let name = |q: Quality| match q {
+            Quality::Low => "Low",
+            Quality::Medium => "Medium",
+            Quality::High => "High",
+            Quality::Ultra => "Highest",
+        };
+        Frame::new().fill(card_color()).stroke(Stroke::new(1.0, line_color())).corner_radius(8.0).inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Best settings for your PC").font(title(20.0)));
+            ui.label(RichText::new(format!("{}  ·  {}", system::short_gpu(&gpu), cpu)).color(dim_color()).font(body(13.0)));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(vec2(150.0, 34.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.set_min_width(150.0);
+                    ui.label("I want to play at");
+                });
+                if let Some(s) = choice(ui, screen, &[(Screen::Hd, "1080p"), (Screen::Qhd, "1440p"), (Screen::Uhd, "4K")]) {
+                    self.screen = Some(s);
+                }
+            });
+            let known = fps::source(&g.name).is_some() && fps::knows_card(&gpu);
+            if known {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(vec2(150.0, 34.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_min_width(150.0);
+                        ui.label("With settings on");
+                    });
+                    let list = fps::QUALITIES.map(|q| (q, name(q)));
+                    if let Some(q) = choice(ui, self.quality, &list) {
+                        self.quality = q;
+                    }
+                    if fps::can_upscale(&g.name) {
+                        ui.add_space(14.0);
+                        if switch(ui, self.upscale, "DLSS or FSR") {
+                            self.upscale = !self.upscale;
+                        }
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("DLSS or FSR").color(dim_color()));
+                    }
+                });
+            }
+            ui.add_space(6.0);
+            let screen = self.screen.unwrap_or(screen);
+            let up = self.upscale && fps::can_upscale(&g.name);
+            match fps::estimate(&g.name, &gpu, &cpu, screen, self.quality, up) {
+                Some(e) => {
+                    let color = if e.average >= 60 { GOOD } else if e.average >= 40 { accent_color() } else { BAD };
+                    ui.horizontal(|ui| {
+                        let range = if e.low == e.average { e.average.to_string() } else { format!("{} to {}", e.low, e.average) };
+                        let range = if e.at_least { format!("{} FPS or more", e.average) } else { format!("{range} FPS") };
+                        ui.label(RichText::new(format!("About {range}")).font(title(30.0)).color(color));
+                        ui.add_space(8.0);
+                        let feel = match e.average {
+                            90.. => "Very smooth",
+                            60..90 => "Smooth",
+                            40..60 => "Playable",
+                            30..40 => "A bit choppy",
+                            _ => "Too slow to enjoy",
+                        };
+                        ui.label(RichText::new(feel).font(bold(15.0)).color(color));
+                    });
+                    let mut why = vec![if e.measured { "Measured on your exact graphics card." } else { "Worked out from tests of similar graphics cards." }.to_string()];
+                    if e.at_least {
+                        why.push(if e.rays { "Only the highest settings with ray tracing were tested, so you should get more than this." } else { "Only the highest settings were tested, so this is a careful guess and you may well get more." }.into());
+                    } else if e.low < e.average {
+                        why.push("The first number is for busy scenes.".into());
+                    }
+                    if e.capped {
+                        why.push(format!("The game stopped at {} FPS in the test.", e.average));
+                    }
+                    if e.cpu_bound {
+                        why.push("Your processor is the limit here, so lower graphics settings won't help much.".into());
+                    }
+                    if !e.cpu_known {
+                        why.push("GameDock has no tests of your processor, so it could be lower.".into());
+                    }
+                    why.push("Real FPS changes with game updates, drivers, mods and where you are in the game.".into());
+                    ui.add(Label::new(RichText::new(why.join(" ")).color(dim_color()).font(body(13.0))).wrap());
+                    if let Some((q, up, b)) = fps::best(&g.name, &gpu, &cpu, screen, 60) {
+                        let how = format!("{}{}", name(q), if up { " with DLSS or FSR on Quality" } else { "" });
+                        let text = if b.average >= 60 { format!("Best for a smooth 60 FPS: {how}, about {}{} FPS.", b.average, if b.at_least { " or more" } else { "" }) } else if b.at_least { format!("For the most FPS, use {how}: about {} or more. If it's still not smooth, turn on DLSS or FSR.", b.average) } else { format!("60 FPS isn't likely at this resolution. The closest is {how}, about {} FPS. A lower resolution helps most.", b.average) };
+                        ui.add_space(4.0);
+                        note(ui, icon::DONE, GOOD, &text);
+                    }
+                }
+                None => {
+                    let text = if fps::source(&g.name).is_none() { "GameDock doesn't have FPS tests for this game yet, so there's no estimate. The tips below still help." } else { "GameDock doesn't have tests of your graphics card yet, so there's no estimate. The tips below still help." };
+                    note(ui, icon::SPEED, dim_color(), text);
+                }
+            }
+            ui.add_space(8.0);
+            let (own, tips) = fps::tips(&g.name, self.pc.gpu_memory);
+            ui.label(RichText::new(if own { "What to set in this game" } else { "General tips. There are none for this game in particular yet." }).font(bold(15.0)));
+            for t in tips {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(icon::TIP).font(icons(13.0)).color(accent_color()));
+                    let (what, how) = t.split_once(": ").unwrap_or(("", &t));
+                    let mut job = text::LayoutJob::default();
+                    if !what.is_empty() {
+                        job.append(&format!("{what}: "), 0.0, TextFormat { font_id: bold(14.0), color: ink_color(), ..Default::default() });
+                    }
+                    job.append(how, 0.0, TextFormat { font_id: body(14.0), color: ink_color(), ..Default::default() });
+                    ui.add(Label::new(job).wrap());
+                });
+            }
+            if let Some(s) = fps::source(&g.name) {
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("Test results: {s}. Graphics card ranking: Tom's Hardware.")).color(dim_color()).font(body(12.0)));
+            }
+        });
+        ui.add_space(8.0);
+    }
+
+    fn graphics_tab(&mut self, ui: &mut Ui, g: &Game, blocked: bool, acts: &mut Vec<Act>) {
+        self.best_settings(ui, g);
         if blocked {
-            return note(ui, icon::SHIELD, ACCENT, "This is an online game that checks its files, so GameDock doesn't touch its settings. Change them inside the game.");
+            return note(ui, icon::SHIELD, accent_color(), "This is an online game that checks its files, so GameDock doesn't touch its settings. Change them inside the game.");
         }
+        ui.label(RichText::new("Set it for me").font(title(20.0)));
         let undo = graphics::can_undo(&self.data, &g.id);
         if let Err(why) = graphics::find(g) {
-            return note(ui, icon::SETTINGS, DIM, &why);
+            return note(ui, icon::SETTINGS, dim_color(), &why);
         }
         let strong = self.pc.gpu_memory >= 10 * 1_073_741_824;
         let cards = [
@@ -1703,9 +2443,9 @@ impl App {
             (Preset::Looks, icon::LOOKS, "Best looks", if strong { "Turns quality up as far as makes sense, with ray tracing where the game has it. It will run slower." } else { "Turns quality up as far as makes sense. It will run slower. Ray tracing stays as you set it, because it's too heavy for this graphics card." }),
         ];
         for (preset, glyph, name, about) in cards {
-            Frame::new().fill(CARD).stroke(Stroke::new(1.0, LINE)).corner_radius(8.0).inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| {
+            Frame::new().fill(card_color()).stroke(Stroke::new(1.0, line_color())).corner_radius(8.0).inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(glyph).font(icons(24.0)).color(ACCENT));
+                    ui.label(RichText::new(glyph).font(icons(24.0)).color(accent_color()));
                     ui.add_space(6.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if button(ui, icon::DONE, "Use this", Kind::Primary).clicked() {
@@ -1714,7 +2454,7 @@ impl App {
                         ui.with_layout(Layout::top_down(Align::Min), |ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.label(RichText::new(name).font(bold(15.5)));
-                            ui.add(Label::new(RichText::new(about).color(DIM).font(body(13.0))).wrap());
+                            ui.add(Label::new(RichText::new(about).color(dim_color()).font(body(13.0))).wrap());
                         });
                     });
                 });
@@ -1725,7 +2465,7 @@ impl App {
                 acts.push(Act::Preset(g.id.clone(), None));
             }
         } else {
-            ui.label(RichText::new("GameDock keeps a copy of your settings first, so you can always go back.").color(DIM).font(body(13.0)));
+            ui.label(RichText::new("GameDock keeps a copy of your settings first, so you can always go back.").color(dim_color()).font(body(13.0)));
         }
     }
 
@@ -1733,12 +2473,12 @@ impl App {
         if mods.is_empty() {
             ui.add_space(30.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("No mods installed from GameDock yet.").color(DIM).font(body(15.0)));
-                ui.label(RichText::new("Download one, then drop the file on this window.").color(DIM));
+                ui.label(RichText::new("No mods installed from GameDock yet.").color(dim_color()).font(body(15.0)));
+                ui.label(RichText::new("Download one, then drop the file on this window.").color(dim_color()));
             });
         }
         for m in mods.iter().rev() {
-            Frame::new().fill(CARD).corner_radius(8.0).inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
+            Frame::new().fill(card_color()).corner_radius(8.0).inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if button(ui, icon::DELETE, "Remove", Kind::Danger).clicked() {
@@ -1751,7 +2491,7 @@ impl App {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.add(Label::new(RichText::new(&m.name).font(bold(15.0))).truncate());
                             let files = plural(m.files.len(), "file");
-                            ui.label(RichText::new(format!("{}  ·  {files}  ·  installed {}", m.source, ago(m.installed_at))).color(DIM).font(body(13.0)));
+                            ui.label(RichText::new(format!("{}  ·  {files}  ·  installed {}", m.source, ago(m.installed_at))).color(dim_color()).font(body(13.0)));
                         });
                     });
                 });
@@ -1761,10 +2501,10 @@ impl App {
 
     fn browse(&mut self, ui: &mut Ui, profile: &Profile, acts: &mut Vec<Act>) {
         if let Some(text) = profile.note {
-            note(ui, icon::SHIELD, ACCENT, text);
+            note(ui, icon::SHIELD, accent_color(), text);
         }
         if !profile.links.is_empty() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for (name, url) in &profile.links {
                     if button(ui, icon::OPEN, &format!("Open {name}"), Kind::Plain).clicked() {
                         acts.push(Act::Link(url.clone()));
@@ -1779,7 +2519,7 @@ impl App {
         // A game Nexus doesn't know needs one plain sentence, not an empty search form.
         if how == Search::NexusByName && !b.loading && b.error.is_none() && b.page.total == 0 && b.words.trim().is_empty() {
             ui.add_space(30.0);
-            ui.vertical_centered(|ui| ui.label(RichText::new("None of the trusted sites have mods for this game.").color(DIM).font(body(15.0))));
+            ui.vertical_centered(|ui| ui.label(RichText::new(if profile.links.is_empty() { "None of the trusted sites have mods for this game." } else { "Nexus Mods doesn't have this game. Try the sites above." }).color(dim_color()).font(body(15.0))));
             return;
         }
         ui.add_space(6.0);
@@ -1803,7 +2543,7 @@ impl App {
         }
         if b.page.total > 0 {
             let count = if b.page.total == 1 { "1 mod".into() } else { format!("{} mods", count_text(b.page.total)) };
-            ui.label(RichText::new(format!("{count} on {site}. Click one to read about it.")).color(DIM).font(body(13.0)));
+            ui.label(RichText::new(format!("{count} on {site}. Click one to read about it.")).color(dim_color()).font(body(13.0)));
         }
 
         let slow = time - b.asked_at > 4.0;
@@ -1836,14 +2576,14 @@ impl App {
         } else if loading {
             ui.add_space(10.0);
             ui.vertical_centered(|ui| {
-                ui.add(Spinner::new().size(26.0).color(ACCENT));
+                ui.add(Spinner::new().size(26.0).color(accent_color()));
                 if slow {
-                    ui.label(RichText::new(format!("{site} is slow to answer right now. Still waiting.")).color(DIM));
+                    ui.label(RichText::new(format!("{site} is slow to answer right now. Still waiting.")).color(dim_color()));
                 }
             });
         } else if mods.is_empty() {
             ui.add_space(30.0);
-            ui.vertical_centered(|ui| ui.label(RichText::new("No mods match that search.").color(DIM).font(body(15.0))));
+            ui.vertical_centered(|ui| ui.label(RichText::new("No mods match that search.").color(dim_color()).font(body(15.0))));
         } else if more {
             ui.add_space(4.0);
             if button(ui, "", "Show more", Kind::Plain).clicked() {
@@ -1857,24 +2597,24 @@ impl App {
         if !ui.is_rect_visible(rect) {
             return;
         }
-        ui.painter().rect_filled(rect, 8.0, if resp.hovered() { RAISED } else { CARD });
+        ui.painter().rect_filled(rect, 8.0, if resp.hovered() { raised_color() } else { card_color() });
         let art = Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(118.0, 118.0));
-        ui.painter().rect_filled(art, 5.0, RAISED);
+        ui.painter().rect_filled(art, 5.0, raised_color());
         let web = m.image.clone();
         match web.as_ref().and_then(|u| self.pictures.get(&format!("web:{u}"), 300, || Some(Source::Web(u.clone())))) {
             Some(t) => picture(ui, &t, art, 5, 0.5),
             None => {
-                ui.painter().text(art.center(), Align2::CENTER_CENTER, icon::MODS, icons(24.0), DIM);
+                ui.painter().text(art.center(), Align2::CENTER_CENTER, icon::MODS, icons(24.0), dim_color());
             }
         }
         let x = art.right() + 12.0;
         let room = rect.right() - x - 12.0;
-        let name = clipped(ui.painter(), &m.name, bold(14.5), INK, room, 1);
-        ui.painter().galley(pos2(x, rect.top() + 9.0), name, INK);
-        let line = clipped(ui.painter(), &format!("{}  ·  {} downloads", m.author, count_text(m.downloads)), body(12.0), DIM, room, 1);
-        ui.painter().galley(pos2(x, rect.top() + 30.0), line, DIM);
-        let about = clipped(ui.painter(), &m.summary, body(12.5), INK, room, 2);
-        ui.painter().galley(pos2(x, rect.top() + 50.0), about, INK);
+        let name = clipped(ui.painter(), &m.name, bold(14.5), ink_color(), room, 1);
+        ui.painter().galley(pos2(x, rect.top() + 9.0), name, ink_color());
+        let line = clipped(ui.painter(), &format!("{}  ·  {} downloads", m.author, count_text(m.downloads)), body(12.0), dim_color(), room, 1);
+        ui.painter().galley(pos2(x, rect.top() + 30.0), line, dim_color());
+        let about = clipped(ui.painter(), &m.summary, body(12.5), ink_color(), room, 2);
+        ui.painter().galley(pos2(x, rect.top() + 50.0), about, ink_color());
         focus_ring(ui, &resp, rect);
         let label = m.name.clone();
         resp.widget_info(move || WidgetInfo::labeled(Role::Link, true, &label));
@@ -1905,15 +2645,15 @@ impl App {
                 if !ui.is_rect_visible(rect) {
                     continue;
                 }
-                ui.painter().rect_filled(rect, 8.0, if resp.hovered() { RAISED } else { CARD });
+                ui.painter().rect_filled(rect, 8.0, if resp.hovered() { raised_color() } else { card_color() });
                 self.paint_cover(ui, g, Rect::from_min_size(rect.min + vec2(10.0, 7.0), vec2(35.0, 52.0)), 4);
                 let count = self.saved.mods.iter().filter(|m| m.game_id == g.id).count();
                 let (glyph, color, status) = if p.blocked.is_some() {
-                    (icon::SHIELD, DIM, "Online game, mods are off".to_string())
+                    (icon::SHIELD, dim_color(), "Online game, mods are off".to_string())
                 } else if count > 0 {
                     (icon::DONE, GOOD, format!("{count} installed"))
                 } else {
-                    (icon::MODS, ACCENT, "Browse mods".to_string())
+                    (icon::MODS, accent_color(), "Browse mods".to_string())
                 };
                 let mut sites: Vec<&str> = p.links.iter().map(|l| l.0.as_str()).collect();
                 match p.search {
@@ -1925,11 +2665,11 @@ impl App {
                 let status = ui.painter().layout_no_wrap(status, bold(13.0), color);
                 let sx = rect.right() - 16.0 - status.size().x;
                 let room = sx - rect.left() - 100.0;
-                let name = clipped(ui.painter(), &g.name, bold(15.0), INK, room, 1);
-                ui.painter().galley(rect.min + vec2(58.0, 13.0), name, INK);
+                let name = clipped(ui.painter(), &g.name, bold(15.0), ink_color(), room, 1);
+                ui.painter().galley(rect.min + vec2(58.0, 13.0), name, ink_color());
                 let from = if sites.is_empty() { g.store.clone() } else { format!("{}  ·  {}", g.store, sites.join(", ")) };
-                let from = clipped(ui.painter(), &from, body(12.5), DIM, room, 1);
-                ui.painter().galley(rect.min + vec2(58.0, 35.0), from, DIM);
+                let from = clipped(ui.painter(), &from, body(12.5), dim_color(), room, 1);
+                ui.painter().galley(rect.min + vec2(58.0, 35.0), from, dim_color());
                 ui.painter().galley(pos2(sx, rect.center().y - status.size().y / 2.0), status, color);
                 ui.painter().text(pos2(sx - 10.0, rect.center().y), Align2::RIGHT_CENTER, glyph, icons(15.0), color);
                 focus_ring(ui, &resp, rect);
@@ -1941,9 +2681,9 @@ impl App {
             }
             ui.add_space(20.0);
             ui.label(RichText::new("Trusted sites").font(title(22.0)));
-            ui.add(Label::new(RichText::new("GameDock only links to these. It refuses files your browser marked as coming from anywhere else.").color(DIM)).wrap());
+            ui.add(Label::new(RichText::new("GameDock only links to these. It refuses files your browser marked as coming from anywhere else.").color(dim_color())).wrap());
             for s in &catalog::SITES {
-                Frame::new().fill(CARD).corner_radius(8.0).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
+                Frame::new().fill(card_color()).corner_radius(8.0).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if button(ui, icon::OPEN, "Open", Kind::Plain).clicked() {
@@ -1952,7 +2692,7 @@ impl App {
                             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.label(RichText::new(s.name).font(bold(14.5)));
-                                ui.add(Label::new(RichText::new(s.about).color(DIM).font(body(13.0))).truncate());
+                                ui.add(Label::new(RichText::new(s.about).color(dim_color()).font(body(13.0))).truncate());
                             });
                         });
                     });
@@ -1971,6 +2711,7 @@ impl App {
         ui.horizontal(|ui| {
             let (label, to) = match &g {
                 Some(g) => (clip_text(&g.name, 26), View::Game(g.id.clone())),
+                None if self.web_from == View::Free => ("Free games".into(), View::Free),
                 None => ("Mods".into(), View::Mods),
             };
             if button(ui, icon::BACK, &label, Kind::Plain).clicked() {
@@ -1992,13 +2733,17 @@ impl App {
         ui.horizontal(|ui| {
             let can = g.as_ref().is_some_and(|g| catalog::profile(g).target.is_some());
             let (glyph, color, text) = match (&self.downloading, site) {
-                (Some(name), _) => (icon::DOWNLOAD, ACCENT, format!("Downloading {name}. GameDock installs it when it's done.")),
-                _ if reading => (icon::NEWS, DIM, "You're reading the news. Nothing can be downloaded from this page.".into()),
-                (_, "Steam Workshop") => (icon::DOWNLOAD, DIM, "Press Subscribe and Steam installs it. You may need to sign in, or use Open in Steam.".into()),
-                (_, "Nexus Mods") if can => (icon::DOWNLOAD, DIM, "Press Manual download. GameDock checks and installs it for you. Nexus asks you to sign in first.".into()),
-                _ if can => (icon::DOWNLOAD, DIM, "Press the site's download button. GameDock checks and installs the mod for you.".into()),
-                _ if g.is_some() => (icon::SHIELD, DIM, "Mods for this game can't be installed from GameDock.".into()),
-                _ => (icon::SHIELD, DIM, "To install a mod, open this site from a game's page instead.".into()),
+                (Some(name), _) => (icon::DOWNLOAD, accent_color(), format!("Downloading {name}. GameDock installs it when it's done.")),
+                (_, "Epic Games") => (icon::GIFT, dim_color(), "Sign in with your own Epic account and press Get. The game is then yours to keep.".into()),
+                _ if reading => (icon::NEWS, dim_color(), "You're reading the news. Nothing can be downloaded from this page.".into()),
+                (_, "Steam Workshop") => (icon::DOWNLOAD, dim_color(), "Press Subscribe and Steam installs it. You may need to sign in, or use Open in Steam.".into()),
+                (_, "Nexus Mods") if can => (icon::DOWNLOAD, dim_color(), "Press Manual download. GameDock checks and installs it for you. Nexus asks you to sign in first.".into()),
+                _ if can && catalog::site_for(&self.web_url).is_some_and(|s| s.ask_first) => {
+                    (icon::WARNING, accent_color(), "Press the mod's own download button. Big Download or Install boxes are often ads. GameDock shows you what the mod changes first.".into())
+                }
+                _ if can => (icon::DOWNLOAD, dim_color(), "Press the site's download button. GameDock checks and installs the mod for you.".into()),
+                _ if g.is_some() => (icon::SHIELD, dim_color(), "Mods for this game can't be installed from GameDock.".into()),
+                _ => (icon::SHIELD, dim_color(), "To install a mod, open this site from a game's page instead.".into()),
             };
             ui.label(RichText::new(glyph).font(icons(14.0)).color(color));
             ui.add(Label::new(RichText::new(text).color(color).font(body(13.0))).truncate());
@@ -2006,7 +2751,7 @@ impl App {
         let mut room = ui.available_rect_before_wrap();
         room.max.x += 16.0;
         room.min.x -= 24.0;
-        ui.painter().rect_filled(room, 0.0, CARD);
+        ui.painter().rect_filled(room, 0.0, card_color());
         // The site covers everything drawn below it, so leave a strip for messages.
         if self.toast.is_some() {
             room.max.y -= 84.0;
@@ -2023,7 +2768,7 @@ impl App {
                 let _ = send.send(Msg::Web(e));
                 wake.request_repaint();
             };
-            match Web::open(frame, &self.data, &self.web_url, tell) {
+            match Web::open(frame, &self.data, &self.web_url, !self.saved.show_ads, tell) {
                 Ok(w) => self.web = Some(w),
                 Err(e) => {
                     let back = if let View::Web(Some(id)) = &self.view { View::Game(id.clone()) } else { View::Mods };
@@ -2063,13 +2808,13 @@ impl App {
             let Some(c) = self.circle.clone() else {
                 if self.trouble.is_none() {
                     ui.add_space(30.0);
-                    ui.vertical_centered(|ui| ui.add(Spinner::new().size(26.0).color(ACCENT)));
+                    ui.vertical_centered(|ui| ui.add(Spinner::new().size(26.0).color(accent_color())));
                 }
                 return;
             };
             self.friends_me(ui, &c, acts);
             let person = |ui: &mut Ui, p: &Person, about: &str, color: Color32, acts: &mut Vec<Act>, buttons: &[(&str, &str, Kind, Act2)]| {
-                Frame::new().fill(CARD).corner_radius(8.0).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
+                Frame::new().fill(card_color()).corner_radius(8.0).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             for (glyph, label, kind, make) in buttons.iter().rev() {
@@ -2084,7 +2829,7 @@ impl App {
                                 let (dot, _) = ui.allocate_exact_size(vec2(12.0, 34.0), Sense::hover());
                                 ui.painter().circle_filled(dot.center(), 5.0, color);
                                 ui.add(Label::new(RichText::new(&p.name).font(bold(15.0))).truncate());
-                                ui.add(Label::new(RichText::new(about).color(if color == GOOD { GOOD } else { DIM }).font(body(13.0))).truncate());
+                                ui.add(Label::new(RichText::new(about).color(if color == GOOD { GOOD } else { dim_color() }).font(body(13.0))).truncate());
                             });
                         });
                     });
@@ -2097,7 +2842,7 @@ impl App {
             if !c.requests.is_empty() {
                 head(ui, "Friend requests".into());
                 for p in &c.requests {
-                    person(ui, p, "wants to be friends", ACCENT, acts, &[
+                    person(ui, p, "wants to be friends", accent_color(), acts, &[
                         (icon::DONE, "Accept", Kind::Primary, |p| send("accept", p, format!("You and {} are friends.", p.name))),
                         ("", "Decline", Kind::Plain, |p| send("remove", p, "Request declined.".into())),
                         (icon::BLOCK, "", Kind::Danger, block),
@@ -2107,7 +2852,7 @@ impl App {
             let online = c.friends.iter().filter(|p| p.online).count();
             head(ui, if c.friends.is_empty() { "Your friends".into() } else { format!("Your friends ({online} of {} online)", c.friends.len()) });
             if c.friends.is_empty() {
-                ui.label(RichText::new("Nobody here yet. Send your code to a friend, or type theirs above.").color(DIM));
+                ui.label(RichText::new("Nobody here yet. Send your code to a friend, or type theirs above.").color(dim_color()));
             }
             for p in &c.friends {
                 let about = match (p.online, p.playing.as_str()) {
@@ -2115,7 +2860,7 @@ impl App {
                     (true, "") => "Online".into(),
                     (true, game) => format!("Playing {game}"),
                 };
-                person(ui, p, &about, if p.online { GOOD } else { LINE }, acts, &[
+                person(ui, p, &about, if p.online { GOOD } else { line_color() }, acts, &[
                     (icon::DELETE, "", Kind::Plain, |p| Act::Ask(Dialog::Sure {
                         title: format!("Remove {}?", p.name),
                         text: "You won't see each other in GameDock any more. You can add each other again later.",
@@ -2128,7 +2873,7 @@ impl App {
             if !c.sent.is_empty() {
                 head(ui, "Waiting for an answer".into());
                 for p in &c.sent {
-                    person(ui, p, "hasn't answered yet", LINE, acts, &[("", "Take back", Kind::Plain, |p| send("remove", p, "Request taken back.".into()))]);
+                    person(ui, p, "hasn't answered yet", line_color(), acts, &[("", "Take back", Kind::Plain, |p| send("remove", p, "Request taken back.".into()))]);
                 }
             }
             if !c.blocked.is_empty() {
@@ -2138,7 +2883,7 @@ impl App {
                 }
             }
             head(ui, "Privacy".into());
-            ui.add(Label::new(RichText::new(SHARED).color(DIM)).wrap());
+            ui.add(Label::new(RichText::new(SHARED).color(dim_color())).wrap());
             ui.horizontal(|ui| {
                 if button(ui, icon::REFRESH, "Get a new code", Kind::Plain).on_hover_text("Your old code stops working. Your friends stay.").clicked() {
                     acts.push(Act::Friends(Ask::Do { path: "newcode", body: serde_json::json!({}), said: "You have a new code. The old one stopped working.".into() }));
@@ -2160,7 +2905,7 @@ impl App {
         ui.add(Label::new("See when your friends are online and what they're playing, whichever store their games come from. You don't need an email or a password.").wrap());
         ui.add_space(8.0);
         if friends::server().is_empty() {
-            return note(ui, icon::CLOCK, ACCENT, "Friends isn't switched on yet. It's coming in an update.");
+            return note(ui, icon::CLOCK, accent_color(), "Friends isn't switched on yet. It's coming in an update.");
         }
         ui.horizontal(|ui| {
             let resp = look::field(ui, icon::PERSON, "my-name", &mut self.my_name, "Pick a name friends will see", 300.0, 24);
@@ -2172,7 +2917,7 @@ impl App {
                 acts.push(Act::Friends(Ask::Join(self.my_name.trim().into())));
             }
             if self.friends_busy {
-                ui.add(Spinner::new().size(20.0).color(ACCENT));
+                ui.add(Spinner::new().size(20.0).color(accent_color()));
             }
         });
         ui.add_space(8.0);
@@ -2181,10 +2926,10 @@ impl App {
 
     /// My name, my code, and the box for adding someone.
     fn friends_me(&mut self, ui: &mut Ui, c: &Circle, acts: &mut Vec<Act>) {
-        Frame::new().fill(CARD).corner_radius(8.0).inner_margin(Margin::symmetric(16, 14)).show(ui, |ui| {
+        Frame::new().fill(card_color()).corner_radius(8.0).inner_margin(Margin::symmetric(16, 14)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Your code").color(DIM));
-                ui.label(RichText::new(code_text(&c.code)).font(title(24.0)).color(ACCENT));
+                ui.label(RichText::new("Your code").color(dim_color()));
+                ui.label(RichText::new(code_text(&c.code)).font(title(24.0)).color(accent_color()));
                 if button(ui, icon::COPY, "Copy", Kind::Plain).clicked() {
                     acts.push(Act::Copy(code_text(&c.code)));
                 }
@@ -2219,7 +2964,7 @@ impl App {
             });
         });
         if c.hidden {
-            note(ui, icon::HIDE, ACCENT, "You appear offline. Friends can't see that you're here or what you're playing.");
+            note(ui, icon::HIDE, accent_color(), "You appear offline. Friends can't see that you're here or what you're playing.");
         }
     }
 
@@ -2230,11 +2975,11 @@ impl App {
             return;
         }
         let Some(Dialog::Edit(e)) = &mut self.dialog else { return };
-        let frame = Frame::new().fill(SIDE).stroke(Stroke::new(1.0, LINE)).corner_radius(12.0).inner_margin(24.0);
+        let frame = Frame::new().fill(side_color()).stroke(Stroke::new(1.0, line_color())).corner_radius(12.0).inner_margin(24.0);
         let shown = Modal::new(Id::unique("edit")).frame(frame).backdrop_color(Color32::from_black_alpha(170)).show(ctx, |ui| {
             ui.set_width(480.0);
             ui.label(RichText::new("Which game is this?").font(title(21.0)));
-            ui.add(Label::new(RichText::new("Pick the right one to get its artwork, news, mods and graphics presets.").color(DIM)).wrap());
+            ui.add(Label::new(RichText::new("Pick the right one to get its artwork, news, mods and graphics presets.").color(dim_color())).wrap());
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let resp = look::field(ui, icon::EDIT, "game-name", &mut e.name, "Name of the game", 340.0, 80);
@@ -2249,13 +2994,13 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 let mut line = |ui: &mut Ui, label: &str, on: bool, act: Act| {
                     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width() - 8.0, 34.0), Sense::click());
-                    ui.painter().rect_filled(rect, 6.0, if on || resp.hovered() { RAISED } else { CARD });
+                    ui.painter().rect_filled(rect, 6.0, if on || resp.hovered() { raised_color() } else { card_color() });
                     let y = rect.center().y;
                     if on {
-                        ui.painter().text(pos2(rect.left() + 12.0, y), Align2::LEFT_CENTER, icon::DONE, icons(14.0), ACCENT);
+                        ui.painter().text(pos2(rect.left() + 12.0, y), Align2::LEFT_CENTER, icon::DONE, icons(14.0), accent_color());
                     }
-                    let text = clipped(ui.painter(), label, if on { bold(14.0) } else { body(14.0) }, INK, rect.width() - 50.0, 1);
-                    ui.painter().galley(pos2(rect.left() + 38.0, y - text.size().y / 2.0), text, INK);
+                    let text = clipped(ui.painter(), label, if on { bold(14.0) } else { body(14.0) }, ink_color(), rect.width() - 50.0, 1);
+                    ui.painter().galley(pos2(rect.left() + 38.0, y - text.size().y / 2.0), text, ink_color());
                     focus_ring(ui, &resp, rect);
                     let name = label.to_string();
                     resp.widget_info(move || WidgetInfo::labeled(Role::Button, true, &name));
@@ -2266,7 +3011,7 @@ impl App {
                 match &e.list {
                     None => {
                         ui.add_space(20.0);
-                        ui.vertical_centered(|ui| ui.add(Spinner::new().size(24.0).color(ACCENT)));
+                        ui.vertical_centered(|ui| ui.add(Spinner::new().size(24.0).color(accent_color())));
                     }
                     Some(Err(why)) => note(ui, icon::WARNING, BAD, why),
                     Some(Ok(list)) => {
@@ -2286,7 +3031,7 @@ impl App {
                     if button(ui, icon::DELETE, "", Kind::Plain).on_hover_text("Go back to the normal artwork").clicked() {
                         acts.push(Act::NoCover);
                     }
-                    ui.add(Label::new(RichText::new(file_name(c)).color(DIM)).truncate());
+                    ui.add(Label::new(RichText::new(file_name(c)).color(dim_color())).truncate());
                 }
             });
             ui.horizontal(|ui| {
@@ -2294,7 +3039,7 @@ impl App {
                     acts.push(Act::PickRoot);
                 }
                 let place = e.root.as_ref().map_or("Not known. Mods can't be installed until you pick it.".into(), |r| r.display().to_string());
-                ui.add(Label::new(RichText::new(place).color(DIM)).truncate());
+                ui.add(Label::new(RichText::new(place).color(dim_color())).truncate());
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -2319,7 +3064,7 @@ impl App {
             self.dialog = None;
             return;
         };
-        let frame = Frame::new().fill(SIDE).stroke(Stroke::new(1.0, LINE)).corner_radius(12.0).inner_margin(24.0);
+        let frame = Frame::new().fill(side_color()).stroke(Stroke::new(1.0, line_color())).corner_radius(12.0).inner_margin(24.0);
         let shown = Modal::new(Id::unique("surprise")).frame(frame).backdrop_color(Color32::from_black_alpha(170)).show(ctx, |ui| {
             ui.set_width(330.0);
             ui.vertical_centered(|ui| {
@@ -2329,7 +3074,7 @@ impl App {
                 self.paint_cover(ui, &g, rect, 8);
                 ui.add_space(8.0);
                 ui.add(Label::new(RichText::new(&g.name).font(bold(16.0))).truncate());
-                ui.label(RichText::new(format!("{}  ·  {}", g.store, played_text(&g))).color(DIM).font(body(13.0)));
+                ui.label(RichText::new(format!("{}  ·  {}", g.store, played_text(&g))).color(dim_color()).font(body(13.0)));
             });
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -2354,13 +3099,13 @@ impl App {
     fn dialogs(&self, ctx: &Context, acts: &mut Vec<Act>) {
         let modal = |id: &str| {
             Modal::new(Id::unique(id))
-                .frame(Frame::new().fill(SIDE).stroke(Stroke::new(1.0, LINE)).corner_radius(12.0).inner_margin(24.0))
+                .frame(Frame::new().fill(side_color()).stroke(Stroke::new(1.0, line_color())).corner_radius(12.0).inner_margin(24.0))
                 .backdrop_color(Color32::from_black_alpha(170))
         };
         if let Some(text) = &self.busy {
             modal("busy").show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(Spinner::new().size(22.0).color(ACCENT));
+                    ui.add(Spinner::new().size(22.0).color(accent_color()));
                     ui.label(RichText::new(text).font(bold(15.0)));
                 });
             });
@@ -2368,6 +3113,64 @@ impl App {
         }
         let shown = match &self.dialog {
             None | Some(Dialog::Surprise(_) | Dialog::Edit(_)) => return,
+            Some(Dialog::WhatsNew) => modal("new").show(ctx, |ui| {
+                ui.set_width(480.0);
+                let notes = patch_notes();
+                let Some((version, lines)) = notes.first() else { return };
+                ui.label(RichText::new(format!("What's new in GameDock {version}")).font(title(21.0)));
+                ui.add_space(4.0);
+                note_lines(ui, lines);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if button(ui, icon::DONE, "Got it", Kind::Primary).clicked() {
+                        acts.push(Act::Close);
+                    }
+                    if button(ui, "", "All patch notes", Kind::Plain).clicked() {
+                        acts.extend([Act::Close, Act::Show(View::Notes)]);
+                    }
+                });
+            }),
+            Some(Dialog::AddPlugin(file, p)) => modal("plugin").show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.label(RichText::new(format!("Add {}?", p.name)).font(title(21.0)));
+                ui.label(RichText::new(format!("Made by {}", p.author)).color(dim_color()));
+                if !p.about.is_empty() {
+                    ui.add(Label::new(&p.about).wrap());
+                }
+                ui.add_space(4.0);
+                let able: &[&str] = if p.has_script() { &["See your games and play time", "Show its own page and messages", "Start a game when you press its button"] } else { &["Change GameDock's colours"] };
+                for (glyph, color, lines) in [(icon::DONE, GOOD, able), (icon::SHIELD, dim_color(), &["Can't reach your files, the internet or other programs"][..])] {
+                    for l in lines {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(glyph).font(icons(14.0)).color(color));
+                            ui.label(*l);
+                        });
+                    }
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if button(ui, icon::ADD, "Add plugin", Kind::Primary).clicked() {
+                        acts.push(Act::AddPlugin(file.clone()));
+                    }
+                    if button(ui, "", "Cancel", Kind::Plain).clicked() {
+                        acts.push(Act::Close);
+                    }
+                });
+            }),
+            Some(Dialog::DropPlugin(id, name)) => modal("drop-plugin").show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.label(RichText::new(format!("Remove {name}?")).font(title(21.0)));
+                ui.add(Label::new("Everything it remembered is deleted too.").wrap());
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if button(ui, icon::DELETE, "Remove plugin", Kind::Danger).clicked() {
+                        acts.push(Act::DropPlugin(id.clone()));
+                    }
+                    if button(ui, "", "Cancel", Kind::Plain).clicked() {
+                        acts.push(Act::Close);
+                    }
+                });
+            }),
             Some(Dialog::Sure { title: head, text, yes, ask }) => modal("sure").show(ctx, |ui| {
                 ui.set_width(420.0);
                 ui.label(RichText::new(head).font(title(21.0)));
@@ -2391,7 +3194,7 @@ impl App {
                     ui.add_space(4.0);
                     ui.label(RichText::new("What's new").font(bold(14.0)));
                     ScrollArea::vertical().max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
-                        ui.add(Label::new(RichText::new(&u.notes).color(DIM)).wrap());
+                        ui.add(Label::new(RichText::new(&u.notes).color(dim_color())).wrap());
                     });
                 }
                 ui.add_space(10.0);
@@ -2441,14 +3244,14 @@ impl App {
                     line(ui, icon::WARNING, BAD, format!("Contains programs that can run on your PC: {}", names.join(", ")));
                 }
                 if !plan.replaces.is_empty() {
-                    line(ui, icon::SHIELD, ACCENT, format!("Replaces {}. Copies are kept so you can undo this.", plural(plan.replaces.len(), "existing file")));
+                    line(ui, icon::SHIELD, accent_color(), format!("Replaces {}. Copies are kept so you can undo this.", plural(plan.replaces.len(), "existing file")));
                 }
                 let extra = if plan.skipped > 0 { format!(". Leaves out {} the game doesn't need", plural(plan.skipped, "file")) } else { String::new() };
-                line(ui, icon::FOLDER, DIM, format!("Puts {} in {}{extra}", plural(plan.files.len(), "file"), plan.root.display()));
+                line(ui, icon::FOLDER, dim_color(), format!("Puts {} in {}{extra}", plural(plan.files.len(), "file"), plan.root.display()));
                 ScrollArea::vertical().max_height(130.0).auto_shrink([false, true]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     for (_, rel) in plan.files.iter().take(200) {
-                        ui.add(Label::new(RichText::new(rel.display().to_string()).font(body(12.0)).color(DIM)).truncate());
+                        ui.add(Label::new(RichText::new(rel.display().to_string()).font(body(12.0)).color(dim_color())).truncate());
                     }
                 });
                 ui.add_space(10.0);
@@ -2478,7 +3281,7 @@ impl App {
         let area = Area::new(Id::unique("toast")).order(Order2::Foreground).anchor(Align2::CENTER_BOTTOM, vec2(115.0, -48.0));
         let clicked = area
             .show(ctx, |ui| {
-                Frame::new().fill(RAISED).stroke(Stroke::new(1.0, *color)).corner_radius(8.0).inner_margin(Margin::symmetric(18, 12)).show(ui, |ui| {
+                Frame::new().fill(raised_color()).stroke(Stroke::new(1.0, *color)).corner_radius(8.0).inner_margin(Margin::symmetric(18, 12)).show(ui, |ui| {
                     ui.set_max_width(540.0);
                     ui.add(Label::new(text).wrap());
                 });
@@ -2521,8 +3324,8 @@ impl App {
         if let Some(file) = dropped.first().cloned() {
             match &self.view {
                 View::Game(id) if dropped.len() == 1 => self.check_mod(ctx, id.clone(), file, None),
-                View::Game(_) => self.say(ctx, "Drop one mod at a time.", DIM),
-                _ => self.say(ctx, "Open a game first, then drop the mod on its page.", DIM),
+                View::Game(_) => self.say(ctx, "Drop one mod at a time.", dim_color()),
+                _ => self.say(ctx, "Open a game first, then drop the mod on its page.", dim_color()),
             }
         }
     }
@@ -2541,13 +3344,18 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
             ctx.request_repaint_after_secs(2.0);
         }
-        let status = Frame::new().fill(SIDE).inner_margin(Margin::symmetric(14, 0));
+        let photo = self.saved.photo_dark.and_then(|_| {
+            let file = self.data.join("background.jpg");
+            self.pictures.get("photo", 2560, || Some(Source::File(file)))
+        });
+        look::backdrop(ui, photo.as_ref(), self.saved.photo_dark.unwrap_or(0));
+        let status = Frame::new().fill(surface(side_color(), 0.55)).inner_margin(Margin::symmetric(14, 0));
         egui::Panel::bottom("status").exact_size(28.0).resizable(false).show_separator_line(true).frame(status).show(ui, |ui| self.status_bar(ui));
-        let side = Frame::new().fill(SIDE).inner_margin(Margin::symmetric(12, 14));
+        let side = Frame::new().fill(surface(side_color(), 0.55)).inner_margin(Margin::symmetric(12, 14));
         egui::Panel::left("side").exact_size(230.0).resizable(false).show_separator_line(true).frame(side).show(ui, |ui| self.sidebar(ui, &mut acts));
-        let top = Frame::new().fill(SIDE).inner_margin(Margin::symmetric(16, 11));
+        let top = Frame::new().fill(surface(side_color(), 0.55)).inner_margin(Margin::symmetric(16, 11));
         egui::Panel::top("top").exact_size(56.0).resizable(false).show_separator_line(true).frame(top).show(ui, |ui| self.top_bar(ui, &mut acts));
-        let main = Frame::new().fill(BG).inner_margin(Margin { left: 24, right: 16, top: 16, bottom: 0 });
+        let main = Frame::new().fill(surface(bg_color(), 0.0)).inner_margin(Margin { left: 24, right: 16, top: 16, bottom: 0 });
         CentralPanel::default().frame(main).show(ui, |ui| match self.view.clone() {
             View::Library => self.library(ui, &mut acts),
             View::Game(id) => self.game_page(ui, &id, &mut acts),
@@ -2555,8 +3363,23 @@ impl eframe::App for App {
             View::Friends => self.friends_page(ui, &mut acts),
             View::System => self.system_page(ui, &mut acts),
             View::Settings => self.settings_page(ui, &mut acts),
+            View::Notes => self.notes_page(ui, &mut acts),
+            View::Free => self.free_page(ui, &mut acts),
+            View::Plugins => self.plugins_page(ui, &mut acts),
+            View::Plugin(id) => self.plugin_page(ui, &id, &mut acts),
             View::Web(game) => self.web_page(ui, game, &mut acts),
         });
+        if self.festive() {
+            let time = ctx.input(|i| i.time);
+            if self.web_room.is_none() {
+                look::snow(ui, ctx.content_rect(), time);
+            }
+            look::lights(&ctx.layer_painter(LayerId::new(Order2::Middle, Id::unique("lights"))), pos2(230.0, 55.0), ctx.content_rect().width() - 230.0, time);
+            // Moves only while someone is looking, so it never slows down a game.
+            if ctx.input(|i| i.viewport().focused.unwrap_or(false)) {
+                ctx.request_repaint_after_secs(0.05);
+            }
+        }
         self.dialogs(&ctx, &mut acts);
         self.surprise_dialog(&ctx, &mut acts);
         self.edit_dialog(&ctx, &mut acts);
@@ -2603,6 +3426,15 @@ fn surprise(games: &[&Game], before: &str, now: u64, seed: u64) -> Option<String
     match pool.len() {
         0 => games.first().map(|g| g.id.clone()),
         n => Some(pool[(mixed % n as u64) as usize].id.clone()),
+    }
+}
+
+fn note_lines(ui: &mut Ui, lines: &[&str]) {
+    for l in lines {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("•").color(accent_color()).font(bold(14.0)));
+            ui.add(Label::new(*l).wrap());
+        });
     }
 }
 
@@ -2732,10 +3564,13 @@ mod shots {
                         Some(Dialog::Update) => self.act(ctx, Act::Update),
                         Some(Dialog::Sure { ask, .. }) => self.act(ctx, Act::Friends(ask)),
                         Some(Dialog::Surprise(id)) => self.act(ctx, Act::Play(id)),
+                        Some(Dialog::AddPlugin(f, _)) => self.act(ctx, Act::AddPlugin(f)),
+                        Some(Dialog::DropPlugin(id, _)) => self.act(ctx, Act::DropPlugin(id)),
                         Some(Dialog::Edit(e)) => {
                             self.dialog = Some(Dialog::Edit(e));
                             self.act(ctx, Act::SaveEdit);
                         }
+                        Some(Dialog::WhatsNew) => {}
                         None => eprintln!("no dialog to accept"),
                     },
                     "remove" => {
@@ -2777,6 +3612,23 @@ mod shots {
                     }
                     "surprise" => self.act(ctx, Act::Surprise),
                     "wait" => {}
+                    "plugins" => self.act(ctx, Act::Show(View::Plugins)),
+                    "notes" => self.act(ctx, Act::Show(View::Notes)),
+                    "free" => self.act(ctx, Act::Show(View::Free)),
+                    "photo" => {
+                        let done = look::prepare_photo(Path::new(&arg), &self.data.join("background.jpg"));
+                        let _ = self.send.send(Msg::Photo(Some(done)));
+                    }
+                    "close" => self.dialog = None,
+                    "plugin" => self.act(ctx, Act::Show(View::Plugin(arg))),
+                    "toggle" => self.act(ctx, Act::Toggle(arg)),
+                    "click" => {
+                        let View::Plugin(id) = self.view.clone() else { return };
+                        self.act(ctx, Act::PluginClick(id, arg));
+                    }
+                    "plugzip" => {
+                        let _ = self.send.send(Msg::PickedPlugin(Some(arg.into())));
+                    }
                     "addgame" => {
                         let _ = self.send.send(Msg::PickedGame(Some(arg.into())));
                     }

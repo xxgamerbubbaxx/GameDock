@@ -229,7 +229,7 @@ pub fn playables(games: &[Game], hidden: &[String]) -> Vec<Playable> {
     list.collect()
 }
 
-fn playing_now(games: &[Playable]) -> Option<String> {
+pub fn playing_now(games: &[Playable]) -> Option<String> {
     // Steam keeps the running game's number in the registry.
     let steam = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
         .open_subkey(r"Software\Valve\Steam")

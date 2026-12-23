@@ -3,6 +3,8 @@
 mod app;
 mod catalog;
 mod core;
+mod fps;
+mod free;
 mod friends;
 mod graphics;
 mod identify;
@@ -10,7 +12,9 @@ mod installer;
 mod look;
 mod news;
 mod pictures;
+mod plugins;
 mod scanner;
+mod setup;
 mod system;
 mod updater;
 mod web;
@@ -20,6 +24,9 @@ use std::os::windows::fs::OpenOptionsExt;
 
 fn main() {
     let data = core::default_data_dir();
+    if setup::run(&data) {
+        return;
+    }
     if let Err(e) = std::fs::create_dir_all(&data) {
         return complain(&format!("GameDock can't create its folder at {}: {e}", data.display()));
     }
@@ -32,12 +39,13 @@ fn main() {
         Ok(s) => s,
         Err(e) => return complain(&format!("GameDock can't read its saved settings: {e}")),
     };
+    setup::refresh();
     installer::clear_staging(&data);
     let _ = std::fs::remove_dir_all(web::downloads(&data));
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("GameDock")
+            .with_title(core::APP)
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([900.0, 600.0])
             .with_icon(look::window_icon()),

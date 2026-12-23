@@ -8,7 +8,7 @@ use eframe::egui;
 use std::path::{Path, PathBuf};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::raw_window_handle::HasWindowHandle;
-use wry::{NewWindowResponse, Rect, WebContext, WebView, WebViewBuilder};
+use wry::{NewWindowResponse, Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
 pub enum Event {
     Moved(String),
@@ -30,10 +30,45 @@ pub struct Web {
     shown: bool,
 }
 
+/// Cookies and sign-ins: with ads, and without.
+pub const FOLDERS: [&str; 2] = ["web", "web-quiet"];
+
 /// Where downloads wait until they are checked. Emptied at every start.
 pub fn downloads(data: &Path) -> PathBuf {
     data.join("downloads")
 }
+
+/// Advertising networks, by the end of their address. Sites keep their own hosts.
+const ADS: [&str; 96] = [
+    "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google.com", "googletagservices.com", "2mdn.net", "amazon-adsystem.com",
+    "adnxs.com", "adsrvr.org", "rubiconproject.com", "pubmatic.com", "openx.net", "criteo.com", "criteo.net", "casalemedia.com", "indexww.com", "sharethrough.com",
+    "taboola.com", "outbrain.com", "teads.tv", "smartadserver.com", "sascdn.com", "33across.com", "triplelift.com", "3lift.com", "media.net", "yieldmo.com", "gumgum.com",
+    "sovrn.com", "lijit.com", "bidswitch.net", "adform.net", "contextweb.com", "mgid.com", "revcontent.com", "adroll.com", "zedo.com", "propellerads.com",
+    "popads.net", "popcash.net", "adsterra.com", "exoclick.com", "exosrv.com", "juicyads.com", "trafficjunky.net", "adcolony.com", "unrulymedia.com", "spotxchange.com",
+    "spotx.tv", "springserve.com", "primis.tech", "connatix.com", "ex.co", "vidazoo.com", "aniview.com", "playwire.com", "intergient.com", "intergi.com", "venatusmedia.com",
+    "vntsm.com", "nitropay.com", "nitrocnct.com", "adthrive.com", "mediavine.com", "ezoic.net", "ezojs.com", "freestar.com", "freestar.io", "pub.network", "snigelweb.com",
+    "adinplay.com", "publift.com", "fuseplatform.net", "monetixads.com",
+    // These bring ads back in past blockers, or prepare them.
+    "html-load.cc", "btloader.com", "ad-delivery.net", "dns-finder.com", "imasdk.googleapis.com", "creativecdn.com", "richaudience.com", "seedtag.com", "turn.com", "fastclick.net", "durationmedia.net",
+    "openxcdn.net", "crwdcntrl.net", "ccgateway.net", "id5-sync.com", "rlcdn.com", "liadm.com", "hadronid.net", "optable.co", "everesttech.net", "adtrafficquality.google", "fundingchoicesmessages.google.com",
+];
+
+/// The page engine looks these addresses up as "nowhere", so nothing from them ever loads.
+fn engine_options(block_ads: bool) -> String {
+    let mut out = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection".to_string();
+    if block_ads {
+        let rules: Vec<String> = ADS.iter().map(|a| format!("MAP {a} ~NOTFOUND,MAP *.{a} ~NOTFOUND")).collect();
+        out += &format!(" --host-resolver-rules=\"{}\"", rules.join(","));
+    }
+    out
+}
+
+/// Closes the gaps that blocked ads leave behind.
+const TIDY: &str = r#"(() => {
+  const css = 'ins.adsbygoogle,[id^="google_ads_"],[id^="div-gpt-ad"],[id^="aswift_"],iframe[src*="doubleclick"],iframe[src*="googlesyndication"],iframe[id^="google_ads"],[class*="nitro-ad"],[id^="nitro-"],[data-ad-slot],[data-google-query-id],.ad-container,.ad-wrapper,.ad-slot,.adsbox,.advertisement,.pw-tag,.pw-corner-ad-video,[id^="pw-oop"],#adBanner,.leaderboard_ad,iframe[src*="/media/block/"]{display:none!important}';
+  const add = () => { const s = document.createElement('style'); s.textContent = css; (document.head || document.documentElement).appendChild(s); };
+  if (document.documentElement) add(); else document.addEventListener('DOMContentLoaded', add);
+})();"#;
 
 fn allowed(url: &str) -> bool {
     page_name(url).is_some() || url == "about:blank"
@@ -48,12 +83,17 @@ fn short(url: &str) -> String {
 }
 
 impl Web {
-    pub fn open(window: &impl HasWindowHandle, data: &Path, url: &str, tell: impl Fn(Event) + Clone + 'static) -> Result<Web, String> {
-        let mut context = WebContext::new(Some(data.join("web")));
+    pub fn open(window: &impl HasWindowHandle, data: &Path, url: &str, block_ads: bool, tell: impl Fn(Event) + Clone + 'static) -> Result<Web, String> {
+        // Nexus gives half the download speed when ads are blocked, so its ads stay.
+        let block_ads = block_ads && site_for(url).is_none_or(|s| s.name != "Nexus Mods");
+        // The engine can't change its options while it runs, so each way has a folder of its own.
+        let mut context = WebContext::new(Some(data.join(if block_ads { FOLDERS[1] } else { FOLDERS[0] })));
         let folder = downloads(data);
         let (nav, new, start, done, load) = (tell.clone(), tell.clone(), tell.clone(), tell.clone(), tell);
         let view = WebViewBuilder::new_with_web_context(&mut context)
             .with_url(url)
+            .with_additional_browser_args(engine_options(block_ads))
+            .with_initialization_script(if block_ads { TIDY } else { "" })
             .with_visible(false)
             .with_background_color((26, 31, 39, 255))
             .with_navigation_handler(move |url| {
@@ -153,6 +193,17 @@ pub fn fetch(data: &Path, url: &str, name: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ad_blocking_never_touches_the_sites_themselves() {
+        let own = crate::catalog::SITES.iter().flat_map(|s| s.domains).copied();
+        for d in own.chain(["users.nexusmods.com", "steamstatic.com", "challenges.cloudflare.com", "eurogamer.net", "pcgamer.com", "gamespot.com", "dexerto.com"]) {
+            assert!(!ADS.iter().any(|a| d == *a || d.ends_with(&format!(".{a}")) || a.ends_with(&format!(".{d}"))), "{d}");
+        }
+        assert!(ADS.iter().all(|a| a.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))));
+        assert!(!engine_options(false).contains("MAP") && engine_options(true).contains("MAP *.doubleclick.net ~NOTFOUND"));
+        assert!(engine_options(true).len() < 12_000, "Windows limits how long a command can be");
+    }
 
     #[test]
     fn only_trusted_pages_open() {

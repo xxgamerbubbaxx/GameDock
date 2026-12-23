@@ -11,38 +11,80 @@ pub struct Site {
     pub about: &'static str,
     /// Downloads must come from one of these domains (or below them).
     pub domains: &'static [&'static str],
+    /// Show what a mod changes before installing it, because less is known about how uploads are checked.
+    pub ask_first: bool,
 }
 
-pub const SITES: [Site; 5] = [
+pub const SITES: [Site; 10] = [
     Site {
         name: "Nexus Mods",
         url: "https://www.nexusmods.com/",
         about: "The largest mod site. Scans uploads for viruses.",
         domains: &["nexusmods.com", "nexus-cdn.com"],
+        ask_first: false,
     },
     Site {
         name: "Steam Workshop",
         url: "https://steamcommunity.com/workshop/",
         about: "Built into Steam. Subscribe and Steam installs the mod.",
         domains: &["steamcommunity.com", "steampowered.com", "steamusercontent.com"],
+        ask_first: false,
     },
     Site {
         name: "Farming Simulator ModHub",
         url: "https://www.farming-simulator.com/mods.php",
         about: "Run by the makers of Farming Simulator, who test each mod.",
         domains: &["farming-simulator.com", "giants-software.com"],
+        ask_first: false,
     },
     Site {
         name: "Modrinth",
         url: "https://modrinth.com/",
         about: "Open-source Minecraft mod site.",
         domains: &["modrinth.com"],
+        ask_first: false,
     },
     Site {
         name: "CurseForge",
         url: "https://www.curseforge.com/",
         about: "Long-running site for Minecraft and other games.",
         domains: &["curseforge.com", "forgecdn.net"],
+        ask_first: false,
+    },
+    Site {
+        name: "GTA5-Mods.com",
+        url: "https://www.gta5-mods.com/",
+        about: "The biggest collection of GTA V mods.",
+        domains: &["gta5-mods.com"],
+        ask_first: true,
+    },
+    Site {
+        name: "Thunderstore",
+        url: "https://thunderstore.io/",
+        about: "Mods for Lethal Company, Valheim, R.E.P.O. and many other games.",
+        domains: &["thunderstore.io"],
+        ask_first: true,
+    },
+    Site {
+        name: "GameBanana",
+        url: "https://gamebanana.com/",
+        about: "Skins, maps and mods for hundreds of games since 2001.",
+        domains: &["gamebanana.com"],
+        ask_first: true,
+    },
+    Site {
+        name: "mod.io",
+        url: "https://mod.io/g",
+        about: "Used by game makers for official mod support.",
+        domains: &["mod.io", "modcdn.io"],
+        ask_first: true,
+    },
+    Site {
+        name: "Mod DB",
+        url: "https://www.moddb.com/mods",
+        about: "Home of big mods and total conversions since 2002.",
+        domains: &["moddb.com", "dbolical.com"],
+        ask_first: true,
     },
 ];
 
@@ -63,6 +105,10 @@ pub fn page_name(url: &str) -> Option<&'static str> {
     let host = host_of(url)?;
     if host == "store.steampowered.com" {
         return Some("Steam");
+    }
+    // For free games: the store and its sign-in page.
+    if ["store.epicgames.com", "www.epicgames.com", "epicgames.com", "accounts.epicgames.com"].contains(&host.as_str()) {
+        return Some("Epic Games");
     }
     let news = NEWS_SITES.iter().find(|(_, d)| host == *d || host.ends_with(&format!(".{d}"))).map(|n| n.0);
     news.or_else(|| site_for(url).map(|s| s.name))
@@ -185,6 +231,7 @@ pub fn profile(g: &Game) -> Profile {
     } else if key.starts_with("grandtheftautov") {
         let enhanced = key.contains("enhanced");
         p.search = Some(Search::Nexus(if enhanced { "gta5enhanced" } else { "gta5" }));
+        p.links.push(("GTA5-Mods.com".into(), "https://www.gta5-mods.com/".into()));
         p.note = Some("Story mode only. Going into GTA Online with mods installed can get you banned.");
         p.target = game_folder(&["scripts", "mods", "plugins", "menyoostuff"], &["asi", "dll", "ini"], "");
     } else if key.starts_with("americantrucksimulator") || key.starts_with("eurotrucksimulator2") {
@@ -414,6 +461,27 @@ fn tidy(s: &str) -> String {
     let out = if tag { s.replace(char::is_control, " ") } else { out };
     let out = out.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">");
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Pages for this game on the sites that can say whether they have it. Only exact names count.
+pub fn more_sites(net: &ureq::Agent, game: &str) -> Vec<(String, String)> {
+    let get = |url: String| -> Option<Value> { serde_json::from_str(&net.get(url).call().ok()?.body_mut().read_to_string().ok()?).ok() };
+    let want = normalize(game);
+    let same = |v: &Value| v.as_str().is_some_and(|n| normalize(n) == want);
+    let mut out = Vec::new();
+
+    let words: String = game.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    let found = get(format!("https://thunderstore.io/api/cyberstorm/community/?search={words}"));
+    let hit = found.as_ref().and_then(|j| j["results"].as_array()?.iter().find(|c| same(&c["name"]))?["identifier"].as_str());
+    if let Some(id) = hit.filter(|i| i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) {
+        out.push(("Thunderstore".into(), format!("https://thunderstore.io/c/{id}/")));
+    }
+    let found = get(format!("https://gamebanana.com/apiv11/Util/Search/Results?_sModelName=Game&_sOrder=best_match&_sSearchString={words}"));
+    let hit = found.as_ref().and_then(|j| j["_aRecords"].as_array()?.iter().find(|g| same(&g["_sName"]))?["_idRow"].as_u64());
+    if let Some(id) = hit {
+        out.push(("GameBanana".into(), format!("https://gamebanana.com/games/{id}")));
+    }
+    out
 }
 
 // ---------------------------------------------------------------- one-click Minecraft mods
@@ -671,6 +739,21 @@ mod tests {
     fn site_text_is_flattened() {
         assert_eq!(tidy("A<br />b\n c &amp; d"), "A b c & d");
         assert_eq!(tidy("speed < 5"), "speed < 5");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_more_sites_are_found() {
+        let net = agent();
+        for (game, sites) in [("Valheim", vec!["Thunderstore", "GameBanana"]), ("Lethal Company", vec!["Thunderstore"]), ("Counter-Strike 2", vec!["GameBanana"]), ("No Such Game 12345", vec![])] {
+            let found = more_sites(&net, game);
+            println!("{game}: {found:?}");
+            for s in sites {
+                assert!(found.iter().any(|f| f.0 == s), "{game} on {s}");
+            }
+            assert!(found.iter().all(|f| site_for(&f.1).is_some()));
+            assert!(game != "No Such Game 12345" || found.is_empty());
+        }
     }
 
     #[test]
