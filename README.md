@@ -36,7 +36,8 @@ After that, GameDock updates itself. When a new version is out, an **Update** bu
 
 ## How it keeps mods safe
 
-- It only links to the sites above, and refuses files that your browser marked as coming from anywhere else.
+- You can open any website and install mods from it. When GameDock doesn't know the site, it says so and shows you what the mod changes before anything is installed.
+- Microsoft SmartScreen, part of Windows, checks the pages you open and warns about known dangerous ones.
 - Every file is scanned with Windows Defender before installing.
 - It asks first when a mod contains programs, couldn't be scanned, or came from an unknown place. Otherwise it installs straight away, and Remove puts everything back.
 - Mods are switched off for online games with anti-cheat, such as Call of Duty and Valorant.
