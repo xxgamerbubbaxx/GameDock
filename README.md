@@ -9,6 +9,8 @@ A game launcher for Windows, written in Rust. It puts the games you already have
 
 Windows may warn about an unknown publisher because the app isn't signed.
 
+After that, GameDock updates itself. When a new version is out, an **Update** button appears on the left side of the app. Version 0.1.0 doesn't have this button, so replace it by hand once.
+
 ## What it does
 
 - **Finds your games** from Steam, Xbox / Game Pass, Epic Games, GOG, Ubisoft, EA, Battle.net, Rockstar, Riot, Minecraft and Roblox. You can add anything else by hand.
@@ -29,7 +31,12 @@ No check catches everything. Only install mods you trust.
 - This is an early version. Finding Steam and Xbox games has been tested on a real PC. Starting games, installing mods into real games, and all the other stores need more testing, so please report problems.
 - GameDock never downloads mods itself. Clicking one opens its page in your browser.
 - When you open a game's page, its name may be sent to Nexus Mods to look for mods. Nothing else is shared.
+- It asks GitHub for a newer version each time it starts, and only installs one when you press the button. The download is checked against GitHub's fingerprint first.
 - Settings, backups and the list of installed mods are in `%LOCALAPPDATA%\GameDock`. Remove your mods before deleting that folder.
+
+## Publish an update
+
+Raise `version` near the top of `Cargo.toml` (for example 0.2.0 to 0.2.1) and upload it to `main` along with your changes, or after them. GitHub then tests, builds and publishes the new version, and the upload's message becomes the "What's new" text in the app. If a test fails, nothing is published.
 
 ## Build it
 
