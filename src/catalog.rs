@@ -650,6 +650,7 @@ pub fn fetch(net: &ureq::Agent, d: &Download, dir: &Path, progress: &crate::prog
 #[derive(Clone, Debug, PartialEq)]
 pub enum Origin {
     Trusted(&'static str),
+    /// A site GameDock doesn't know. Its mods are always shown before they are installed.
     Untrusted(String),
     Unknown,
 }

@@ -81,16 +81,13 @@ pub fn clear_staging(data: &Path) {
 
 // ---------------------------------------------------------------- step 1: look, don't touch
 
-/// `site` is the trusted site GameDock itself fetched the file from, if it did.
-pub fn prepare(data: &Path, file: &Path, target: &Target, site: Option<&'static str>) -> Result<Plan, String> {
+/// `site` is where GameDock itself fetched the file from, if it did.
+pub fn prepare(data: &Path, file: &Path, target: &Target, site: Option<Origin>) -> Result<Plan, String> {
     look(data, file, target, site).map(|p| Plan { known: known_as(file, &p.origin), ..p })
 }
 
-fn look(data: &Path, file: &Path, target: &Target, site: Option<&'static str>) -> Result<Plan, String> {
-    let origin = site.map_or_else(|| origin_of(file), Origin::Trusted);
-    if let Origin::Untrusted(host) = &origin {
-        return Err(format!("This file was downloaded from {host}, which isn't on the trusted list. Get the mod from one of the trusted sites instead."));
-    }
+fn look(data: &Path, file: &Path, target: &Target, site: Option<Origin>) -> Result<Plan, String> {
+    let origin = site.unwrap_or_else(|| origin_of(file));
     match target {
         Target::GameFolder { dir, .. } if !dir.is_dir() => return Err("The game's folder is missing. Rescan your library and try again.".into()),
         Target::DropIn { needs, .. } if !needs.is_dir() => {
@@ -426,7 +423,7 @@ pub fn install(data: &Path, state: &Mutex<State>, game_id: &str, plan: &Plan) ->
         id: unique(),
         game_id: game_id.into(),
         name: plan.name.clone(),
-        source: match plan.origin { Origin::Trusted(s) => s.into(), _ => "Unknown source".into() },
+        source: match &plan.origin { Origin::Trusted(s) => s.to_string(), Origin::Untrusted(host) => host.clone(), Origin::Unknown => "Unknown source".into() },
         root: plan.root.clone(),
         installed_at: now(),
         project: plan.project.clone(),
@@ -955,12 +952,15 @@ mod tests {
     }
 
     #[test]
-    fn untrusted_downloads_are_refused() {
+    fn mods_from_unknown_sites_are_always_shown_first() {
         let lab = Lab::new("origin");
         let z = lab.zip("m.zip", &[("archive/a.txt", "x")]);
         let zone = PathBuf::from(format!("{}:Zone.Identifier", z.display()));
         fs::write(&zone, "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://free-mods.example/m.zip\r\n").unwrap();
-        assert!(lab.put(&z, &lab.cyberpunk()).unwrap_err().contains("free-mods.example"));
+        let mut plan = prepare(&lab.data(), &z, &lab.cyberpunk(), None).unwrap();
+        plan.scan = Scan::Clean;
+        assert_eq!(plan.origin, Origin::Untrusted("free-mods.example".into()));
+        assert!(!plan.is_plain(), "never installs by itself");
         fs::write(&zone, "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://cf-files.nexusmods.com/m.zip\r\n").unwrap();
         assert_eq!(prepare(&lab.data(), &z, &lab.cyberpunk(), None).unwrap().origin, Origin::Trusted("Nexus Mods"));
     }
@@ -1040,7 +1040,7 @@ mod tests {
     fn one_click_stops_for_anything_unusual() {
         let lab = Lab::new("plain");
         let z = lab.zip("m.zip", &[("r6/a.reds", "x")]);
-        let mut plan = prepare(&lab.data(), &z, &lab.cyberpunk(), Some("Nexus Mods")).unwrap();
+        let mut plan = prepare(&lab.data(), &z, &lab.cyberpunk(), Some(Origin::Trusted("Nexus Mods"))).unwrap();
         plan.scan = Scan::Clean;
         assert!(plan.is_plain());
         plan.origin = Origin::Trusted("GameBanana");
@@ -1052,7 +1052,7 @@ mod tests {
         plan.scan = Scan::Clean;
         assert!(!plan.is_plain(), "unknown origin");
         let z = lab.zip("p.zip", &[("r6/setup.exe", "x")]);
-        let mut plan = prepare(&lab.data(), &z, &lab.cyberpunk(), Some("Nexus Mods")).unwrap();
+        let mut plan = prepare(&lab.data(), &z, &lab.cyberpunk(), Some(Origin::Trusted("Nexus Mods"))).unwrap();
         plan.scan = Scan::Clean;
         assert!(!plan.is_plain(), "contains a program");
         let dir = lab.dir.join("dl");

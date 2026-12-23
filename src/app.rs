@@ -226,8 +226,10 @@ enum Act {
     NoPhoto,
     PhotoDark(u8),
     ShowAds(bool),
-    /// Opens the last refused link in the person's own browser, or forgets it.
+    /// Opens the page a site wanted in a new window, or forgets it.
     Outside(bool),
+    /// Opens what someone typed: a web address, or words to search for.
+    Go(String),
     LoadFree,
     #[cfg(feature = "dev")]
     Release,
@@ -315,8 +317,10 @@ pub struct App {
     minutes: Vec<String>,
     web: Option<Web>,
     web_url: String,
-    /// The last link that led to a site GameDock doesn't open: its name and address.
+    /// The page a site wanted in a new window: its name and address.
     outside: Option<(String, String)>,
+    /// What is typed in the address box.
+    address: String,
     /// News per game with the time it arrived. None while it is on its way.
     news: HashMap<String, Option<(u64, News)>>,
     /// Extra mod sites found for a game. Asked once each time GameDock runs.
@@ -361,7 +365,7 @@ pub struct App {
     /// When the startup animation began, and how many frames were drawn before that.
     intro: Option<(f64, u8)>,
     /// Finished downloads waiting for their turn.
-    caught: std::collections::VecDeque<(String, PathBuf, &'static str)>,
+    caught: std::collections::VecDeque<(String, PathBuf, Origin)>,
 }
 
 impl App {
@@ -427,6 +431,7 @@ impl App {
             web: None,
             web_url: String::new(),
             outside: None,
+            address: String::new(),
             news: HashMap::new(),
             sites: HashMap::new(),
             free: None,
@@ -567,8 +572,9 @@ impl App {
     }
 
     /// `site` is set when GameDock downloaded the file itself. It then also deletes it afterwards.
-    fn check_mod(&mut self, ctx: &Context, game: String, file: PathBuf, site: Option<&'static str>) {
-        let download = site.and(file.parent()).map(|d| Staging(d.to_path_buf()));
+    fn check_mod(&mut self, ctx: &Context, game: String, file: PathBuf, site: Option<Origin>) {
+        let ours = site.is_some();
+        let download = file.parent().filter(|_| ours).map(|d| Staging(d.to_path_buf()));
         if let Some(why) = self.off("mods") {
             return self.say(ctx, why, BAD);
         }
@@ -579,7 +585,7 @@ impl App {
         let data = self.data.clone();
         self.background(ctx, move || {
             let result = installer::prepare(&data, &file, &target, site).map(|p| Plan { _download: download, ..p });
-            Msg::Planned { game, quick: site.is_some(), result }
+            Msg::Planned { game, quick: ours, result }
         });
     }
 
@@ -615,7 +621,7 @@ impl App {
                     let download = Some(Staging(dir.clone()));
                     progress.restart(&d.name);
                     let file = catalog::fetch(&net, &d, &dir, &progress)?;
-                    let plan = installer::prepare(&data, &file, &target, Some("Modrinth"))?;
+                    let plan = installer::prepare(&data, &file, &target, Some(Origin::Trusted("Modrinth")))?;
                     if let Scan::Skipped(why) = &plan.scan {
                         return Err(format!("{} wasn't checked for viruses, so I didn't install it. {why}.", d.name));
                     }
@@ -692,7 +698,7 @@ impl App {
                 if url != self.web_url {
                     self.outside = None;
                 }
-                if catalog::page_name(&url).is_some() {
+                if catalog::host_of(&url).is_some() {
                     self.web_url = url;
                 }
             }
@@ -706,14 +712,14 @@ impl App {
             }
             web::Event::Blocked(what, Some(url)) => self.outside = Some((what, url)),
             web::Event::Blocked(what, None) => self.say(ctx, format!("GameDock doesn't open {what} links."), dim_color()),
-            web::Event::Refused(what) => self.say(ctx, format!("GameDock stopped a download from {what}, because that site isn't on the trusted list."), BAD),
+            web::Event::Refused(what) => self.say(ctx, format!("GameDock stopped a download from {what}, because it isn't sent securely."), BAD),
             web::Event::Started { url, progress } => self.downloading.push((url, progress)),
-            web::Event::Fetch { url, name, site } => {
+            web::Event::Fetch { url, name, from } => {
                 let progress = Progress::new(&name);
                 self.downloading.push((url.clone(), progress.clone()));
                 let data = self.data.clone();
-                self.background(ctx, move || match web::fetch(&data, &url, &name, &progress) {
-                    Ok(file) => Msg::Web(web::Event::Finished { url, file, site }),
+                self.background(ctx, move || match web::fetch(&data, &url, &name, from, &progress) {
+                    Ok((file, from)) => Msg::Web(web::Event::Finished { url, file, from }),
                     Err(_) => Msg::Web(web::Event::Failed(url)),
                 });
             }
@@ -721,10 +727,10 @@ impl App {
                 self.downloaded(&url);
                 self.say(ctx, "The download didn't finish. Try again.", BAD);
             }
-            web::Event::Finished { url, file, site } => {
+            web::Event::Finished { url, file, from } => {
                 self.downloaded(&url);
                 match &self.view {
-                    View::Web(Some(game)) => self.caught.push_back((game.clone(), file, site)),
+                    View::Web(Some(game)) => self.caught.push_back((game.clone(), file, from)),
                     // They left the site before the download finished, so they don't want it any more.
                     v => {
                         let asked = *v == View::Web(None);
@@ -1224,11 +1230,19 @@ impl App {
                 }
             }
             Act::Link(url) => {
-                if catalog::page_name(&url).is_some() {
+                if catalog::host_of(&url).is_some() {
                     let game = if let View::Game(id) = &self.view { Some(id.clone()) } else { None };
                     self.web_from = if self.view == View::Free { View::Free } else { View::Mods };
                     self.web_url = url;
                     self.show(ctx, View::Web(game));
+                }
+            }
+            Act::Go(typed) => {
+                let Some(url) = web::address(&typed) else { return };
+                self.address.clear();
+                match (&self.view, &self.web) {
+                    (View::Web(_), Some(w)) => w.go(&url),
+                    _ => self.act(ctx, Act::Link(url)),
                 }
             }
             Act::AddGame | Act::PickMod(_) if self.picking => {}
@@ -1325,7 +1339,7 @@ impl App {
                         progress.restart(&f.name);
                         let file = web::fetch_file(&data, &f, &progress)?;
                         let download = file.parent().map(|d| Staging(d.to_path_buf()));
-                        let plan = installer::prepare(&data, &file, &target, Some(f.site))?;
+                        let plan = installer::prepare(&data, &file, &target, Some(Origin::Trusted(f.site)))?;
                         let known = installer::Known { page: f.page, version: f.version, stamp: 0 };
                         Ok(Plan { name: m.name, known, needs: f.needs, _download: download, ..plan })
                     };
@@ -1443,10 +1457,8 @@ impl App {
                 }
             }
             Act::Outside(go) => {
-                if let Some((_, url)) = self.outside.take().filter(|_| go) {
-                    if let Err(e) = open(&url, "", None) {
-                        self.say(ctx, format!("Couldn't open your browser. {e}"), BAD);
-                    }
+                if let (Some((_, url)), Some(w)) = (self.outside.take().filter(|_| go), &self.web) {
+                    w.go(&url);
                 }
             }
             Act::ShowAds(on) => {
@@ -2871,11 +2883,17 @@ impl App {
         if let Some(text) = profile.note {
             note(ui, icon::SHIELD, accent_color(), text);
         }
-        if !profile.links.is_empty() {
+        let name = if let View::Game(id) = &self.view { self.game(id).map(|g| g.name.clone()) } else { None };
+        if !profile.links.is_empty() || profile.target.is_some() {
             ui.horizontal_wrapped(|ui| {
                 for (name, url) in &profile.links {
                     if button(ui, icon::OPEN, &format!("Open {name}"), Kind::Plain).clicked() {
                         acts.push(Act::Link(url.clone()));
+                    }
+                }
+                if let Some(name) = name.filter(|_| profile.target.is_some()) {
+                    if button(ui, icon::SEARCH, "Other websites", Kind::Plain).on_hover_text("Search the web for mods, or go to any site").clicked() {
+                        acts.push(Act::Go(format!("{name} mods")));
                     }
                 }
             });
@@ -2904,7 +2922,7 @@ impl App {
         // A game Nexus doesn't know needs one plain sentence, not an empty search form.
         if how == Search::NexusByName && !b.loading && b.error.is_none() && b.page.total == 0 && b.words.trim().is_empty() {
             ui.add_space(30.0);
-            ui.vertical_centered(|ui| ui.label(RichText::new(if profile.links.is_empty() { "None of the trusted sites have mods for this game." } else { "Nexus Mods doesn't have this game. Try the sites above." }).color(dim_color()).font(body(15.0))));
+            ui.vertical_centered(|ui| ui.label(RichText::new(if profile.links.is_empty() { "The sites GameDock knows have no mods for this game." } else { "Nexus Mods doesn't have this game. Try the sites above." }).color(dim_color()).font(body(15.0))));
             return;
         }
         ui.add_space(6.0);
@@ -3077,8 +3095,9 @@ impl App {
                 }
             }
             ui.add_space(20.0);
-            ui.label(RichText::new("Trusted sites").font(title(22.0)));
-            ui.add(Label::new(RichText::new("GameDock only links to these. It refuses files your browser marked as coming from anywhere else.").color(dim_color())).wrap());
+            ui.label(RichText::new("Mod sites").font(title(22.0)));
+            ui.add(Label::new(RichText::new("These are well known. You can open any other website too. To install a mod, start from the game's page.").color(dim_color())).wrap());
+            self.address_box(ui, 420.0, acts);
             for s in &catalog::SITES {
                 Frame::new().fill(card_color()).corner_radius(8.0).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -3101,9 +3120,17 @@ impl App {
 
     // ------------------------------------------------------------ mod sites
 
+    fn address_box(&mut self, ui: &mut Ui, width: f32, acts: &mut Vec<Act>) {
+        let resp = look::field(ui, icon::SEARCH, "address", &mut self.address, "Search or type a web address", width, 2000);
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.address.trim().is_empty() {
+            acts.push(Act::Go(self.address.clone()));
+        }
+    }
+
     fn web_page(&mut self, ui: &mut Ui, game: Option<String>, acts: &mut Vec<Act>) {
         let site = catalog::page_name(&self.web_url).unwrap_or("");
-        let reading = site == "Steam" || catalog::site_for(&self.web_url).is_none();
+        let known = !site.is_empty();
+        let reading = known && (site == "Steam" || catalog::site_for(&self.web_url).is_none());
         let g = game.as_ref().and_then(|id| self.game(id)).cloned();
         ui.horizontal(|ui| {
             let (label, to) = match &g {
@@ -3130,17 +3157,32 @@ impl App {
                 acts.push(Act::InSteam(self.web_url.clone()));
             }
             ui.add_space(4.0);
-            ui.label(RichText::new(icon::SHIELD).font(icons(14.0)).color(GOOD));
-            ui.add(Label::new(RichText::new(site).font(bold(14.0))).truncate());
+            let width = (ui.available_width() * 0.5).clamp(120.0, 320.0);
+            self.address_box(ui, width, acts);
+            ui.add_space(6.0);
+            if known {
+                ui.label(RichText::new(icon::SHIELD).font(icons(14.0)).color(GOOD));
+                ui.add(Label::new(RichText::new(site).font(bold(14.0))).truncate());
+            } else {
+                // The end of an address says whose it is, so that is the part that always stays.
+                let host = catalog::host_of(&self.web_url).unwrap_or_default();
+                let cut = host.len().saturating_sub(34);
+                let shown = if cut > 0 { format!("…{}", &host[cut..]) } else { host };
+                ui.label(RichText::new("\u{E774}").font(icons(14.0)).color(dim_color()));
+                ui.add(Label::new(RichText::new(shown).font(bold(14.0))).truncate());
+            }
         });
         ui.horizontal(|ui| {
             let can = g.as_ref().is_some_and(|g| catalog::profile(g).target.is_some());
             let (glyph, color, text): (_, _, String) = match (self.downloading.is_empty(), site) {
                 (false, _) => (icon::DOWNLOAD, accent_color(), "GameDock checks it when it's done. Stay on this page until then.".into()),
                 (_, "Epic Games") => (icon::GIFT, dim_color(), "Sign in with your own Epic account and press Get. The game is then yours to keep.".into()),
-                _ if reading => (icon::NEWS, dim_color(), "You're reading the news. Nothing can be downloaded from this page.".into()),
+                _ if reading => (icon::NEWS, dim_color(), "You're reading the news.".into()),
                 (_, "Steam Workshop") => (icon::DOWNLOAD, dim_color(), "Press Subscribe and Steam installs it. You may need to sign in, or use Open in Steam.".into()),
                 (_, "Nexus Mods") if can => (icon::DOWNLOAD, dim_color(), "Press Manual download. GameDock checks and installs it for you. Nexus asks you to sign in first.".into()),
+                _ if can && !known => {
+                    (icon::WARNING, accent_color(), "GameDock doesn't know this site, so only download what you trust. It shows you the mod before installing it.".into())
+                }
                 _ if can && catalog::site_for(&self.web_url).is_some_and(|s| s.ask_first) => {
                     (icon::WARNING, accent_color(), "Press the mod's own download button. Big Download or Install boxes are often ads. GameDock shows you what the mod changes first.".into())
                 }
@@ -3154,8 +3196,8 @@ impl App {
         if let Some((what, _)) = &self.outside {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(icon::OPEN).font(icons(14.0)).color(accent_color()));
-                ui.label(RichText::new(format!("That leads to {}, which GameDock doesn't open. If it was a pop-up, ignore it.", clip_text(what, 40))).font(body(13.0)));
-                if button(ui, "", "Open in my browser", Kind::Plain).clicked() {
+                ui.label(RichText::new(format!("This page wants to open {}. If you didn't click a link to it, it's an ad.", clip_text(what, 40))).font(body(13.0)));
+                if button(ui, "", "Open", Kind::Plain).clicked() {
                     acts.push(Act::Outside(true));
                 }
                 if button(ui, "", "Ignore", Kind::Plain).clicked() {
@@ -3692,7 +3734,8 @@ impl App {
                 };
                 match &plan.origin {
                     Origin::Trusted(site) => line(ui, icon::DONE, GOOD, format!("Downloaded from {site}")),
-                    _ => line(ui, icon::WARNING, BAD, "Windows has no record of where this file came from. Only continue if you got it from a trusted site.".into()),
+                    Origin::Untrusted(host) => line(ui, icon::WARNING, BAD, format!("Downloaded from {}, which GameDock doesn't know. Only install it if you trust that site.", clip_text(host, 60))),
+                    Origin::Unknown => line(ui, icon::WARNING, BAD, "Windows has no record of where this file came from. Only install it if you trust it.".into()),
                 }
                 match &plan.scan {
                     Scan::Clean => line(ui, icon::DONE, GOOD, "Windows Defender found no threats".into()),
