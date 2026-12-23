@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-/// Where the friends server lives. Empty until it is put online.
-const SERVER: &str = "";
+/// Where the friends server lives.
+const SERVER: &str = "https://gamedock-friends.gamedock-app.workers.dev";
 const CHECK_IN: Duration = Duration::from_secs(60);
 const LOOK: Duration = Duration::from_secs(15);
 
