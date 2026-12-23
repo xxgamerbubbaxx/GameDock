@@ -27,7 +27,8 @@ impl App {
     pub(super) fn feature_of(act: &Act) -> Option<&'static str> {
         Some(match act {
             Act::Quick(..) | Act::Grab(..) | Act::PickMod(_) | Act::Install(..) | Act::GetNewer(_) => "mods",
-            Act::Link(url) if catalog::site_for(url).is_some_and(|s| s.name != "Steam Workshop") => "sites",
+            Act::Go(_) => "sites",
+            Act::Link(url) if catalog::site_for(url).map_or(catalog::page_name(url).is_none(), |s| s.name != "Steam Workshop") => "sites",
             Act::Friends(ask) if !matches!(ask, Ask::Leave | Ask::Forget) => "friends",
             Act::LoadFree | Act::GetFree(_) => "free",
             Act::LoadNews(_) => "news",
@@ -815,5 +816,7 @@ mod tests {
         }
         assert_eq!(App::feature_of(&Act::Quick("g".into(), "m".into())), Some("mods"));
         assert_eq!(App::feature_of(&Act::Link("https://www.nexusmods.com/".into())), Some("sites"));
+        assert_eq!(App::feature_of(&Act::Link("https://some-site.example/".into())), Some("sites"));
+        assert_eq!(App::feature_of(&Act::Link("https://store.steampowered.com/app/1/".into())), None);
     }
 }
