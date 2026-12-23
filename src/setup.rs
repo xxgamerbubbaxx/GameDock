@@ -15,7 +15,6 @@ use winreg::RegKey;
 use winreg::enums::HKEY_CURRENT_USER;
 
 const PROGRAM: &str = if cfg!(feature = "dev") { "GameDock Dev.exe" } else { "GameDock.exe" };
-const HELPER: &str = "WebView2Loader.dll";
 const ICON: &str = "GameDock.ico";
 const LINK: &str = if cfg!(feature = "dev") { "GameDock Dev.lnk" } else { "GameDock.lnk" };
 const NO_WINDOW: u32 = 0x0800_0000;
@@ -126,9 +125,8 @@ pub fn install(on_desktop: bool, in_menu: bool) -> Result<PathBuf, String> {
             io::ErrorKind::PermissionDenied => "GameDock is open. Close it and try again.".to_string(),
             _ => format!("Couldn't copy GameDock to {}: {e}", dir.display()),
         })?;
-        let helper = me.with_file_name(HELPER);
-        if helper.is_file() {
-            put(&helper, &dir.join(HELPER)).map_err(|e| format!("Couldn't copy a needed file: {e}"))?;
+        if let Some(name) = HELPER && me.with_file_name(name).is_file() {
+            put(&me.with_file_name(name), &dir.join(name)).map_err(|e| format!("Couldn't copy a needed file: {e}"))?;
         }
     }
     let icon = dir.join(ICON);
@@ -180,7 +178,7 @@ fn uninstall() -> Result<(), String> {
     Command::new(powershell())
         .args(["-NoProfile", "-NonInteractive", "-Command", clean])
         .env("GD_PROGRAM", &program)
-        .env("GD_HELPER", dir.join(HELPER))
+        .env("GD_HELPER", dir.join(HELPER.unwrap_or(ICON)))
         .env("GD_DIR", &dir)
         .current_dir(env_path("SystemRoot"))
         .creation_flags(NO_WINDOW)

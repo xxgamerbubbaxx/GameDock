@@ -33,6 +33,10 @@ pub struct Game {
 /// What this copy calls itself. The developer's copy can sit beside the public one.
 pub const APP: &str = if cfg!(feature = "dev") { "GameDock Dev" } else { "GameDock" };
 
+/// Builds made with the GNU tools need this file beside them. Published ones have it inside, and
+/// the release check refuses a program that so much as names it.
+pub const HELPER: Option<&str> = if cfg!(target_env = "gnu") { Some("WebView2Loader.dll") } else { None };
+
 pub fn env_path(name: &str) -> PathBuf {
     PathBuf::from(std::env::var_os(name).unwrap_or_default())
 }

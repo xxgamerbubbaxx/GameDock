@@ -124,10 +124,8 @@ pub fn install(update: &Update) -> Result<PathBuf, String> {
             if hash_of(&program) != update.sha256 || !program.starts_with(b"MZ") {
                 return Err("The developer build isn't complete. Nothing was changed.".into());
             }
-            // Builds made on this PC need this file beside them. Published ones have it inside.
-            let (helper, place) = (folder.join("WebView2Loader.dll"), exe.with_file_name("WebView2Loader.dll"));
-            if helper.is_file() && !place.exists() {
-                fs::copy(&helper, &place).map_err(|e| format!("Couldn't put a needed file beside GameDock: {e}"))?;
+            if let Some(name) = crate::core::HELPER && folder.join(name).is_file() && !exe.with_file_name(name).exists() {
+                fs::copy(folder.join(name), exe.with_file_name(name)).map_err(|e| format!("Couldn't put a needed file beside GameDock: {e}"))?;
             }
             swap(&exe, &program)?;
             return Ok(exe);
