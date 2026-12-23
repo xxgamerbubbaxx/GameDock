@@ -4,21 +4,28 @@
 
 use crate::catalog::{page_name, site_for};
 use crate::installer;
+use crate::progress::Progress;
 use eframe::egui;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_4;
+use webview2_com::{BytesReceivedChangedEventHandler, DownloadStartingEventHandler};
+use windows_core::Interface;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::raw_window_handle::HasWindowHandle;
-use wry::{NewWindowResponse, Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+use wry::{NewWindowResponse, Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
 pub enum Event {
     Moved(String),
     /// A page wanted a new window; show it in this one.
     Open(String),
     Blocked(String),
-    Started(String),
+    /// Downloads are told apart by their address.
+    Started { url: String, progress: Progress },
     /// The file, and the trusted site it came from.
-    Finished(PathBuf, &'static str),
-    Failed,
+    Finished { url: String, file: PathBuf, site: &'static str },
+    Failed(String),
     /// Edge holds back .jar files until someone confirms them, so GameDock fetches those itself.
     Fetch { url: String, name: String, site: &'static str },
 }
@@ -89,6 +96,9 @@ impl Web {
         // The engine can't change its options while it runs, so each way has a folder of its own.
         let mut context = WebContext::new(Some(data.join(if block_ads { FOLDERS[1] } else { FOLDERS[0] })));
         let folder = downloads(data);
+        // The download that is starting, on its way from the first handler to the one that counts.
+        let starting: Rc<RefCell<Option<Progress>>> = Rc::default();
+        let begun = starting.clone();
         let (nav, new, start, done, load) = (tell.clone(), tell.clone(), tell.clone(), tell.clone(), tell);
         let view = WebViewBuilder::new_with_web_context(&mut context)
             .with_url(url)
@@ -109,6 +119,7 @@ impl Web {
             })
             .with_on_page_load_handler(move |_, url| load(Event::Moved(url)))
             .with_download_started_handler(move |url, path| {
+                begun.take();
                 if site_for(&url).is_none() {
                     start(Event::Blocked(short(&url)));
                     return false;
@@ -120,21 +131,25 @@ impl Web {
                 }
                 let dir = folder.join(installer::unique());
                 if std::fs::create_dir_all(&dir).is_err() {
-                    start(Event::Failed);
+                    start(Event::Failed(url));
                     return false;
                 }
                 *path = dir.join(&name);
-                start(Event::Started(name));
+                let progress = Progress::new(&name);
+                *begun.borrow_mut() = Some(progress.clone());
+                start(Event::Started { url, progress });
                 true
             })
             .with_download_completed_handler(move |url, path, ok| {
                 done(match (site_for(&url), path) {
-                    (Some(site), Some(path)) if ok => Event::Finished(path, site.name),
-                    _ => Event::Failed,
+                    (Some(site), Some(path)) if ok => Event::Finished { file: path, site: site.name, url },
+                    _ => Event::Failed(url),
                 });
             })
             .build_as_child(window)
             .map_err(|_| "Couldn't open the site inside GameDock. Installing Microsoft Edge WebView2 usually fixes this.".to_string())?;
+        // Without this, downloads still work but their bar can't tell how far they are.
+        let _ = count_downloads(&view, starting);
         Ok(Web { view, _context: context, placed: None, shown: false })
     }
 
@@ -173,8 +188,31 @@ impl Web {
     }
 }
 
+/// Wry only says when a download starts and ends, so ask the page engine itself about the rest.
+fn count_downloads(view: &WebView, starting: Rc<RefCell<Option<Progress>>>) -> windows_core::Result<()> {
+    let engine: ICoreWebView2_4 = view.webview().cast()?;
+    let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
+        let (Some(args), Some(progress)) = (args, starting.take()) else { return Ok(()) };
+        // SAFETY: plain calls into the engine on the thread that owns it, with pointers to our own numbers.
+        unsafe {
+            let count = BytesReceivedChangedEventHandler::create(Box::new(move |download, _| {
+                if let Some(d) = download {
+                    let (mut got, mut total) = (0, 0);
+                    d.BytesReceived(&mut got)?;
+                    d.TotalBytesToReceive(&mut total)?;
+                    progress.set(got.max(0) as u64, total.max(0) as u64);
+                }
+                Ok(())
+            }));
+            args.DownloadOperation()?.add_BytesReceivedChanged(&count, &mut 0)
+        }
+    }));
+    // SAFETY: as above. The engine keeps the handler for as long as it needs it.
+    unsafe { engine.add_DownloadStarting(&handler, &mut 0) }
+}
+
 /// Downloads one file from a trusted site. Refuses to be sent on to any other place.
-pub fn fetch(data: &Path, url: &str, name: &str) -> Result<PathBuf, String> {
+pub fn fetch(data: &Path, url: &str, name: &str, progress: &Progress) -> Result<PathBuf, String> {
     use ureq::ResponseExt;
     let failed = |_| "The download didn't finish. Try again.".to_string();
     let net = crate::catalog::agent_with(std::time::Duration::from_secs(600));
@@ -182,7 +220,7 @@ pub fn fetch(data: &Path, url: &str, name: &str) -> Result<PathBuf, String> {
     if site_for(&answer.get_uri().to_string()).is_none() {
         return Err("That download comes from a site GameDock doesn't trust, so I stopped it.".into());
     }
-    let bytes = answer.body_mut().with_config().limit(500_000_000).read_to_vec().map_err(failed)?;
+    let bytes = progress.read(&mut answer, 500_000_000).map_err(failed)?;
     let name = Path::new(name).file_name().ok_or("That download has no usable name.")?;
     let dir = downloads(data).join(installer::unique());
     let saved = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(name), bytes));

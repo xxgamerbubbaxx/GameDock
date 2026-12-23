@@ -366,6 +366,25 @@ pub fn meter(ui: &mut Ui, label: &str, value: &str, percent: f32, warn: bool) {
     ui.painter().rect_filled(full, 4.0, if warn && percent >= 90.0 { BAD } else { accent_color() });
 }
 
+/// How far something has got, 0 to 1. A piece that slides along when nobody knows.
+pub fn progress_bar(ui: &mut Ui, part: Option<f32>) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::hover());
+    resp.widget_info(move || WidgetInfo::labeled(Role::ProgressIndicator, true, part.map_or("Downloading".into(), |p| format!("{:.0} percent", p * 100.0))));
+    ui.painter().rect_filled(rect, 5.0, raised_color());
+    let (from, to) = match part {
+        Some(p) => (0.0, p.clamp(0.0, 1.0)),
+        None => {
+            let at = (ui.input(|i| i.time) * 0.7).fract() as f32 * 1.3 - 0.3;
+            (at.max(0.0), (at + 0.3).min(1.0))
+        }
+    };
+    let left = rect.left() + rect.width() * from;
+    let right = (rect.left() + rect.width() * to).max(if to > 0.0 { (left + 10.0).min(rect.right()) } else { left });
+    if right > left {
+        ui.painter().rect_filled(Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom())), 5.0, accent_color());
+    }
+}
+
 pub fn focus_ring(ui: &Ui, resp: &Response, rect: Rect) {
     if resp.has_focus() {
         ui.painter().rect_stroke(rect.expand(2.0), 8.0, Stroke::new(2.0, ink_color()), StrokeKind::Outside);

@@ -57,7 +57,7 @@ fn dev_build(folder: &Path, mine: &str, now: &str) -> Option<Update> {
     Some(Update { version: format!("{version} (developer build)"), notes, from: From::Dev(folder.into()), sha256 })
 }
 
-fn hash_of(bytes: &[u8]) -> String {
+pub fn hash_of(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -115,7 +115,7 @@ fn numbers(version: &str) -> Option<[u64; 3]> {
 }
 
 /// Downloads and swaps in the new version. Returns the program to start.
-pub fn install(update: &Update) -> Result<PathBuf, String> {
+pub fn install(update: &Update, progress: &crate::progress::Progress) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("Couldn't find GameDock's own file: {e}"))?;
     let url = match &update.from {
         From::Web(url) => url,
@@ -136,7 +136,7 @@ pub fn install(update: &Update) -> Result<PathBuf, String> {
     let bytes = net
         .get(url)
         .call()
-        .and_then(|mut r| r.body_mut().with_config().limit(LIMIT).read_to_vec())
+        .and_then(|mut r| progress.read(&mut r, LIMIT))
         .map_err(|_| "The update didn't finish downloading. Nothing was changed. Try again.".to_string())?;
     let program = unpack(&bytes, &update.sha256)?;
     swap(&exe, &program)?;

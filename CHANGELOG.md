@@ -2,6 +2,11 @@
 
 GameDock shows these under Settings, and once after each update. Newest first.
 
+## 0.6.1
+- A download bar for mods. It shows how much has arrived, how fast it's going and about how long is left.
+- GameDock finds updates while it's open, and the Update button is always in view.
+- Copy and paste now work between GameDock and other programs, such as for friend codes.
+
 ## 0.6.0
 - Christmas theme with lights and a little snow. It comes on by itself in December and leaves after December 26.
 - Plugins: switch on game stats, a weekly goal, a break reminder, barely played games or a play journal, or add your own.

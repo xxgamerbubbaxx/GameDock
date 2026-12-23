@@ -596,12 +596,12 @@ fn main_file(version: &Value) -> Option<Download> {
 }
 
 /// Downloads into `dir` and checks the file against Modrinth's fingerprint.
-pub fn fetch(net: &ureq::Agent, d: &Download, dir: &Path) -> Result<PathBuf, String> {
+pub fn fetch(net: &ureq::Agent, d: &Download, dir: &Path, progress: &crate::progress::Progress) -> Result<PathBuf, String> {
     use sha2::Digest;
     let bytes = net
         .get(&d.url)
         .call()
-        .and_then(|mut r| r.body_mut().with_config().limit(500_000_000).read_to_vec())
+        .and_then(|mut r| progress.read(&mut r, 500_000_000))
         .map_err(|e| offline("Modrinth", &e))?;
     let hash: String = sha2::Sha512::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
     if hash != d.sha512 {
@@ -729,9 +729,9 @@ mod tests {
         assert!(modrinth_files(&net, "modmenu", &loader, &[files[0].project.clone()]).unwrap_err().contains("already"));
         assert!(modrinth_files(&net, "modmenu", &Loader { name: "fabric", version: "1.0".into() }, &[]).unwrap_err().contains("no version"));
         let dir = std::env::temp_dir().join(format!("gamedock-fetch-{}", std::process::id()));
-        assert!(fetch(&net, &files[0], &dir).unwrap().is_file());
+        assert!(fetch(&net, &files[0], &dir, &crate::progress::Progress::new("")).unwrap().is_file());
         let wrong = Download { sha512: "0".repeat(128), ..files[0].clone() };
-        assert!(fetch(&net, &wrong, &dir).unwrap_err().contains("damaged"));
+        assert!(fetch(&net, &wrong, &dir, &crate::progress::Progress::new("")).unwrap_err().contains("damaged"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

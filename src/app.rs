@@ -12,6 +12,7 @@ use crate::installer::{self, Plan, Scan, Staging};
 use crate::look::{self, *};
 use crate::pictures::{Pictures, Source};
 use crate::plugins::{self, Item, Plugin};
+use crate::progress::Progress;
 use crate::scanner::{self, file_name};
 use crate::setup;
 use crate::system::{self, Load, Pc};
@@ -22,6 +23,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+
+#[cfg(feature = "dev")]
+#[path = "release.rs"]
+mod release;
 
 #[derive(Clone, PartialEq)]
 enum View {
@@ -193,6 +198,8 @@ enum Act {
     PhotoDark(u8),
     ShowAds(bool),
     LoadFree,
+    #[cfg(feature = "dev")]
+    Release,
     GetFree(Get),
     Preset(String, Option<Preset>),
 }
@@ -228,6 +235,8 @@ pub struct App {
     shots: shots::Script,
     update: Option<Update>,
     checking: bool,
+    /// When GameDock last looked for a newer version by itself.
+    looked: f64,
     /// Held while open. Let go before starting the new version, which needs it.
     lock: Option<std::fs::File>,
     ask: Sender<Ask>,
@@ -269,7 +278,12 @@ pub struct App {
     load: Arc<Mutex<Load>>,
     utilities: Vec<(&'static str, PathBuf, &'static str)>,
     web_room: Option<Rect>,
-    downloading: Option<String>,
+    /// What the open site is downloading, by address.
+    downloading: Vec<(String, Progress)>,
+    #[cfg(feature = "dev")]
+    desk: release::Desk,
+    /// The download that belongs to `busy`.
+    progress: Option<Progress>,
     /// Finished downloads waiting for their turn.
     caught: std::collections::VecDeque<(String, PathBuf, &'static str)>,
 }
@@ -314,6 +328,7 @@ impl App {
             shots: shots::Script::from_env(),
             update: None,
             checking: false,
+            looked: 0.0,
             lock: Some(lock),
             data: data.clone(),
             ask,
@@ -345,7 +360,10 @@ impl App {
             load: system::watch(),
             utilities: system::utilities(),
             web_room: None,
-            downloading: None,
+            downloading: Vec::new(),
+            #[cfg(feature = "dev")]
+            desk: Default::default(),
+            progress: None,
             caught: Default::default(),
         };
         if updater::just_updated() && app.toast.is_none() {
@@ -470,6 +488,8 @@ impl App {
         };
         let have: Vec<String> = self.saved.mods.iter().filter(|m| m.game_id == game && !m.project.is_empty()).map(|m| m.project.clone()).collect();
         self.busy = Some(format!("Getting {slug} for Minecraft {}", loader.version));
+        let progress = Progress::new(&slug);
+        self.progress = Some(progress.clone());
         let (data, state, net) = (self.data.clone(), self.state.clone(), catalog::agent_with(std::time::Duration::from_secs(300)));
         self.background(ctx, move || {
             let work = || -> Result<String, String> {
@@ -478,7 +498,8 @@ impl App {
                 for d in catalog::modrinth_files(&net, &slug, &loader, &have)? {
                     let dir = web::downloads(&data).join(installer::unique());
                     let download = Some(Staging(dir.clone()));
-                    let file = catalog::fetch(&net, &d, &dir)?;
+                    progress.restart(&d.name);
+                    let file = catalog::fetch(&net, &d, &dir, &progress)?;
                     let plan = installer::prepare(&data, &file, &target, Some("Modrinth"))?;
                     if let Scan::Skipped(why) = &plan.scan {
                         return Err(format!("{} wasn't checked for viruses, so I didn't install it. {why}.", d.name));
@@ -557,21 +578,22 @@ impl App {
                 self.say(ctx, "That button is for other mod managers. Press Manual download instead.", accent_color());
             }
             web::Event::Blocked(what) => self.say(ctx, format!("GameDock blocked {what}. It only opens trusted mod and news sites."), dim_color()),
-            web::Event::Started(name) => self.downloading = Some(name),
+            web::Event::Started { url, progress } => self.downloading.push((url, progress)),
             web::Event::Fetch { url, name, site } => {
-                self.downloading = Some(name.clone());
+                let progress = Progress::new(&name);
+                self.downloading.push((url.clone(), progress.clone()));
                 let data = self.data.clone();
-                self.background(ctx, move || match web::fetch(&data, &url, &name) {
-                    Ok(file) => Msg::Web(web::Event::Finished(file, site)),
-                    Err(_) => Msg::Web(web::Event::Failed),
+                self.background(ctx, move || match web::fetch(&data, &url, &name, &progress) {
+                    Ok(file) => Msg::Web(web::Event::Finished { url, file, site }),
+                    Err(_) => Msg::Web(web::Event::Failed(url)),
                 });
             }
-            web::Event::Failed => {
-                self.downloading = None;
+            web::Event::Failed(url) => {
+                self.downloaded(&url);
                 self.say(ctx, "The download didn't finish. Try again.", BAD);
             }
-            web::Event::Finished(file, site) => {
-                self.downloading = None;
+            web::Event::Finished { url, file, site } => {
+                self.downloaded(&url);
                 match &self.view {
                     View::Web(Some(game)) => self.caught.push_back((game.clone(), file, site)),
                     // They left the site before the download finished, so they don't want it any more.
@@ -587,7 +609,17 @@ impl App {
         }
     }
 
+    /// Takes a download that ended off the list.
+    fn downloaded(&mut self, url: &str) {
+        if let Some(i) = self.downloading.iter().position(|d| d.0 == url) {
+            self.downloading.remove(i);
+        }
+    }
+
     fn receive(&mut self, ctx: &Context) {
+        if self.busy.is_none() {
+            self.progress = None;
+        }
         self.pictures.receive(ctx);
         if self.busy.is_none() && !self.minutes.is_empty() {
             for id in std::mem::take(&mut self.minutes) {
@@ -902,7 +934,8 @@ impl App {
         let from_news = matches!(self.view, View::Web(_)) && self.tab == Tab::News;
         self.browser = None;
         if !matches!(view, View::Web(_)) {
-            (self.web, self.downloading) = (None, None);
+            self.web = None;
+            self.downloading.clear();
         }
         self.view = view;
         self.asked_page = 0.0;
@@ -1117,6 +1150,8 @@ impl App {
                 let _ = std::fs::remove_file(self.data.join("background.jpg"));
             }
             Act::PhotoDark(dark) => self.change(ctx, |s| s.photo_dark = Some(dark)),
+            #[cfg(feature = "dev")]
+            Act::Release => self.desk.show_up(&self.data),
             Act::LoadFree => {
                 if !self.free_busy {
                     self.free_busy = true;
@@ -1311,7 +1346,9 @@ impl App {
                 self.dialog = None;
                 let Some(update) = self.update.clone() else { return };
                 self.busy = Some(format!("Downloading GameDock {}", update.version));
-                self.background(ctx, move || Msg::Updated(updater::install(&update)));
+                let progress = Progress::new("GameDock");
+                self.progress = Some(progress.clone());
+                self.background(ctx, move || Msg::Updated(updater::install(&update, &progress)));
             }
         }
     }
@@ -1320,7 +1357,16 @@ impl App {
 
     fn sidebar(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
         let me = Frame::new().inner_margin(Margin { left: 0, right: 0, top: 10, bottom: 0 });
-        egui::Panel::bottom("me").resizable(false).show_separator_line(false).frame(me).show(ui, |ui| self.me_card(ui, acts));
+        egui::Panel::bottom("me").resizable(false).show_separator_line(false).frame(me).show(ui, |ui| {
+            // Kept out of the list above, which can be longer than the window.
+            if let Some(u) = &self.update {
+                if button(ui, icon::DOWNLOAD, &format!("Update to {}", u.version.split(' ').next().unwrap_or("")), Kind::Primary).clicked() {
+                    acts.push(Act::AskUpdate);
+                }
+                ui.add_space(8.0);
+            }
+            self.me_card(ui, acts);
+        });
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.groups(ui, acts));
     }
 
@@ -1417,16 +1463,12 @@ impl App {
             }
         }
         head(ui, "UTILITIES");
+        #[cfg(feature = "dev")]
+        row(ui, icon::OPEN, "Release this build", self.desk.open, Act::Release);
         row(ui, icon::GIFT, "Free games", self.view == View::Free, Act::Show(View::Free));
         row(ui, icon::DICE, "Surprise me", false, Act::Surprise);
         for (name, program, args) in &self.utilities {
             row(ui, icon::APP, name, false, Act::Run(program.clone(), args));
-        }
-        if let Some(u) = &self.update {
-            ui.add_space(12.0);
-            if button(ui, icon::DOWNLOAD, &format!("Update to {}", u.version), Kind::Primary).clicked() {
-                acts.push(Act::AskUpdate);
-            }
         }
     }
 
@@ -2732,8 +2774,8 @@ impl App {
         });
         ui.horizontal(|ui| {
             let can = g.as_ref().is_some_and(|g| catalog::profile(g).target.is_some());
-            let (glyph, color, text) = match (&self.downloading, site) {
-                (Some(name), _) => (icon::DOWNLOAD, accent_color(), format!("Downloading {name}. GameDock installs it when it's done.")),
+            let (glyph, color, text): (_, _, String) = match (self.downloading.is_empty(), site) {
+                (false, _) => (icon::DOWNLOAD, accent_color(), "GameDock checks it when it's done. Stay on this page until then.".into()),
                 (_, "Epic Games") => (icon::GIFT, dim_color(), "Sign in with your own Epic account and press Get. The game is then yours to keep.".into()),
                 _ if reading => (icon::NEWS, dim_color(), "You're reading the news. Nothing can be downloaded from this page.".into()),
                 (_, "Steam Workshop") => (icon::DOWNLOAD, dim_color(), "Press Subscribe and Steam installs it. You may need to sign in, or use Open in Steam.".into()),
@@ -2748,6 +2790,10 @@ impl App {
             ui.label(RichText::new(glyph).font(icons(14.0)).color(color));
             ui.add(Label::new(RichText::new(text).color(color).font(body(13.0))).truncate());
         });
+        for (_, p) in &self.downloading {
+            download_bar(ui, p);
+            ui.add_space(4.0);
+        }
         let mut room = ui.available_rect_before_wrap();
         room.max.x += 16.0;
         room.min.x -= 24.0;
@@ -2761,6 +2807,8 @@ impl App {
 
     fn place_web(&mut self, ctx: &Context, frame: &eframe::Frame) {
         let covered = self.dialog.is_some() || self.busy.is_some();
+        #[cfg(feature = "dev")]
+        let covered = covered || self.desk.open;
         let room = self.web_room.take().filter(|_| !covered);
         if self.web.is_none() && room.is_some() && matches!(self.view, View::Web(_)) {
             let (send, wake) = (self.send.clone(), ctx.clone());
@@ -3108,6 +3156,11 @@ impl App {
                     ui.add(Spinner::new().size(22.0).color(accent_color()));
                     ui.label(RichText::new(text).font(bold(15.0)));
                 });
+                if let Some(p) = &self.progress {
+                    ui.add_space(6.0);
+                    ui.set_width(420.0);
+                    download_bar(ui, p);
+                }
             });
             return;
         }
@@ -3339,6 +3392,12 @@ impl eframe::App for App {
         self.receive(&ctx);
         let mut acts = Vec::new();
         self.keys_and_drops(&ctx, &mut acts);
+        // People leave GameDock open for days. Developer builds are on this PC, so looking costs next to nothing.
+        let time = ctx.input(|i| i.time);
+        if time - self.looked > if cfg!(feature = "dev") { 30.0 } else { 3.0 * 3600.0 } && self.busy.is_none() {
+            self.looked = time;
+            self.check_update(&ctx, false);
+        }
 
         // Keeps the readings moving, but only while someone can see them.
         if ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
@@ -3381,6 +3440,8 @@ impl eframe::App for App {
             }
         }
         self.dialogs(&ctx, &mut acts);
+        #[cfg(feature = "dev")]
+        self.desk.show(&ctx, &self.data, self.update.is_some());
         self.surprise_dialog(&ctx, &mut acts);
         self.edit_dialog(&ctx, &mut acts);
         self.toast(&ctx);
@@ -3427,6 +3488,25 @@ fn surprise(games: &[&Game], before: &str, now: u64, seed: u64) -> Option<String
         0 => games.first().map(|g| g.id.clone()),
         n => Some(pool[(mixed % n as u64) as usize].id.clone()),
     }
+}
+
+/// One download: its name, a bar, and how far it is.
+fn download_bar(ui: &mut Ui, progress: &Progress) {
+    let s = progress.state();
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let part = s.part().map_or(String::new(), |p| format!("{:.0}%", (p * 100.0).floor()));
+            ui.label(RichText::new(part).font(bold(13.0)));
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(Label::new(RichText::new(&s.name).font(bold(13.0))).truncate());
+            });
+        });
+    });
+    progress_bar(ui, s.part());
+    let text = if s.done() { "Downloaded. Checking it now.".into() } else { s.text() };
+    ui.label(RichText::new(text).color(dim_color()).font(body(12.5)));
+    // The count changes on another thread, so look again soon.
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(if s.part().is_some() { 100 } else { 33 }));
 }
 
 fn note_lines(ui: &mut Ui, lines: &[&str]) {
@@ -3583,6 +3663,11 @@ mod shots {
                     }
                     "update" => self.act(ctx, Act::AskUpdate),
                     "check" => self.act(ctx, Act::CheckUpdate),
+                    #[cfg(feature = "dev")]
+                    "release" => self.act(ctx, Act::Release),
+                    #[cfg(feature = "dev")]
+                    "paste" => self.desk.paste(ctx),
+                    "copy" => ctx.copy_text(arg),
                     "friends" => self.act(ctx, Act::Show(View::Friends)),
                     "system" => self.act(ctx, Act::Show(View::System)),
                     "tab" => self.tab = if arg == "news" { Tab::News } else { Tab::Graphics },

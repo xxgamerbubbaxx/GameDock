@@ -13,6 +13,7 @@ mod look;
 mod news;
 mod pictures;
 mod plugins;
+mod progress;
 mod scanner;
 mod setup;
 mod system;
