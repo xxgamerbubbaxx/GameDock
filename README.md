@@ -13,7 +13,7 @@ After that, GameDock updates itself. When a new version is out, an **Update** bu
 
 ## What it does
 
-- **Finds your games** from Steam, Xbox / Game Pass, Epic Games, GOG, Ubisoft, EA, Battle.net, Rockstar, Riot, Minecraft and Roblox. You can add anything else by hand.
+- **Finds your games** from Steam, Xbox / Game Pass, Epic Games, GOG, Ubisoft, EA, Battle.net, Rockstar, Riot, Minecraft and Roblox. You can add anything else by hand, and it gets the same treatment: GameDock works out which game it is and finds its artwork, mods, news and graphics presets. It also counts your play time while GameDock is open.
 - **Searches mods** on Nexus Mods and Modrinth inside the launcher, and opens Steam Workshop, the official Farming Simulator ModHub and CurseForge in the app.
 - **Has friends.** Swap a friend code to see who's online and what they're playing, whichever store the game is from. No email or password needed.
 - **Shows news for every game:** official updates and patch notes, plus leaks and rumors from gaming news sites, clearly marked as unconfirmed.
@@ -38,6 +38,7 @@ No check catches everything. Only install mods you trust.
 - The sites inside GameDock use Microsoft Edge WebView2, which comes with Windows 11.
 - When you open a game's page, its name may be sent to Nexus Mods to look for mods. Nothing else is shared unless you turn on friends.
 - Friends is off until you turn it on. Then the friends server keeps your chosen name, your code, your friends list and the game you're playing now. Only friends you accept see when you're online and what you play. Your name also shows to people you send a request to and to anyone who enters your code. To limit abuse, a scrambled form of your internet address is kept for about a day when you join. "Turn off friends" deletes your name, code and friends list. The server's code is in the `server` folder. It runs on Cloudflare, with its request log turned off.
+- When you add a game by hand, its name is looked up in Steam's public search to find the right artwork.
 - Opening a game's news asks Steam for that game's updates. Leaks come from the public feeds of seven news sites, which aren't told which games you have.
 - It asks GitHub for a newer version each time it starts, and only installs one when you press the button. The download is checked against GitHub's fingerprint first.
 - Settings, backups and the list of installed mods are in `%LOCALAPPDATA%\GameDock`. Remove your mods before deleting that folder.
