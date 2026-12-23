@@ -1,0 +1,35 @@
+# Patch notes
+
+GameDock shows these under Settings, and once after each update. Newest first.
+
+## 0.6.0
+- Christmas theme with lights and a little snow. It comes on by itself in December and leaves after December 26.
+- Plugins: switch on game stats, a weekly goal, a break reminder, barely played games or a play journal, or add your own.
+- Five colour themes, and your own photo as the background.
+- Free games: see what Epic and Steam are giving away, and popular free-to-play games.
+- Best settings for your PC on every game's Graphics tab, with an FPS estimate for some games.
+- Patch notes inside the app.
+- Five more mod sites: GTA5-Mods.com, Thunderstore, GameBanana, mod.io and Mod DB. Mods from them always show you what they change first.
+- Most ads are gone from the sites that open inside GameDock. Nexus Mods keeps its ads, because it halves your download speed without them. You can switch this off in Settings.
+- An installer that adds a desktop shortcut and a place in the Start menu.
+
+## 0.5.0
+- Games you add by hand now get artwork, mods, news, graphics presets, play time and size, just like games from a store.
+- GameDock works out which game you added. Press Edit on its page if it got it wrong.
+
+## 0.4.0
+- Friends: swap codes to see who's online and what they're playing. It stays off until you turn it on.
+- Appear offline, block people, get a new code, or turn friends off, which deletes your friends data.
+
+## 0.3.0
+- A new look, with System and Settings pages.
+- Mod sites open inside GameDock, and Minecraft mods from Modrinth install with one click.
+- News for every game: official updates, plus leaks and rumors.
+- Graphics presets for best FPS or best looks in some games, with a way back to your own settings.
+- Surprise me picks a game for you.
+
+## 0.2.0
+- GameDock can update itself.
+
+## 0.1.0
+- The first version: finds your games from every store, and installs and removes mods safely.

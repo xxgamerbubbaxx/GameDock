@@ -1,6 +1,6 @@
 [package]
 name = "gamedock"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "A Windows game launcher with mods from trusted sites"
 
@@ -8,11 +8,12 @@ description = "A Windows game launcher with mods from trusted sites"
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 rfd = "0.18.0"
+rhai = { version = "1.27.0", features = ["sync", "serde", "no_module"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sha2 = "0.11.3"
 ureq = { version = "3.6.0", default-features = false, features = ["native-tls", "gzip"] }
-windows-sys = { version = "0.101.0", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101.0", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug"] }
 winreg = "0.56.0"
 wry = { version = "0.58.2", default-features = false }
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
@@ -20,6 +21,8 @@ zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 [features]
 # Lets the test script save pictures of each screen. Never on in normal builds.
 shots = []
+# The developer's own copy: another name and icon, and updates that come from this PC alone.
+dev = []
 
 [profile.release]
 opt-level = 2
