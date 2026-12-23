@@ -1,0 +1,60 @@
+# Publishes a new GameDock whenever the version number in Cargo.toml goes up.
+# Everyone who has GameDock is then offered the update inside the app.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.toml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: release
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Look at the version number
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1 | tr -d '\r')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::The version in Cargo.toml must look like 1.2.3"; exit 1; }
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name')
+          if grep -qxF "v$version" <<< "$tags"; then
+            echo "Version $version is already published, so there is nothing to do."
+          else
+            echo "new=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Test and build
+        if: steps.version.outputs.new == 'yes'
+        env:
+          # Builds the C runtime in, so people don't have to install anything else.
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo test --release
+          cargo build --release
+
+      - name: Publish
+        if: steps.version.outputs.new == 'yes'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          mkdir out
+          cp target/release/gamedock.exe out/GameDock.exe
+          cp README.md out/
+          (cd out && 7z a -tzip ../GameDock-windows.zip GameDock.exe README.md)
+          # The upload's message becomes the "What's new" text in the app.
+          git log -1 --format=%B | grep -vi '^co-authored-by:' > notes.md || true
+          gh release create "$TAG" GameDock-windows.zip --target "$GITHUB_SHA" --title "GameDock ${TAG#v}" --notes-file notes.md
