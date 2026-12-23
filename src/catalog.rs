@@ -134,7 +134,8 @@ const ONLINE: [&str; 23] = [
 
 pub fn profile(g: &Game) -> Profile {
     let key = normalize(&g.name);
-    let steam = g.steam_id.as_deref().unwrap_or("");
+    // Workshop mods only work for people who have the game on Steam.
+    let steam = g.steam_id.as_deref().filter(|_| g.store == "Steam").unwrap_or("");
     let mut p = Profile::default();
 
     // Call of Duty titles that share the modern anti-cheat. The older ones do allow mods.

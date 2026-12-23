@@ -5,6 +5,7 @@ mod catalog;
 mod core;
 mod friends;
 mod graphics;
+mod identify;
 mod installer;
 mod look;
 mod news;

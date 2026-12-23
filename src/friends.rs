@@ -61,6 +61,7 @@ pub enum Report {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Playable {
+    id: String,
     name: String,
     steam_id: Option<String>,
     exe: Option<String>,
@@ -219,10 +220,11 @@ fn read(v: Value) -> Result<Circle, Trouble> {
 pub fn playables(games: &[Game], hidden: &[String]) -> Vec<Playable> {
     let low = |p: &Path| p.to_string_lossy().to_lowercase();
     let list = games.iter().filter(|g| !hidden.contains(&g.id)).map(|g| {
-        let exe = Some(PathBuf::from(&g.launch)).filter(|p| p.is_absolute() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")));
-        // A game added by hand may sit in a folder full of other programs, so only its own file counts.
-        let dir = g.dir.as_ref().filter(|d| g.steam_id.is_none() && !g.id.starts_with("manual:") && d.components().count() > 3);
-        Playable { name: g.name.clone(), steam_id: g.steam_id.clone(), exe: exe.map(|p| low(&p)), dir: dir.map(|d| low(d) + "\\") }
+        let exe = g.exe.clone().or_else(|| Some(PathBuf::from(&g.launch))).filter(|p| p.is_absolute() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")));
+        // The number only means "running through Steam" for games that came from there.
+        let steam_id = g.steam_id.clone().filter(|_| g.store == "Steam");
+        let dir = g.dir.as_ref().filter(|d| steam_id.is_none() && !crate::identify::is_shared(d));
+        Playable { id: g.id.clone(), name: g.name.clone(), steam_id, exe: exe.map(|p| low(&p)), dir: dir.map(|d| low(d) + "\\") }
     });
     list.collect()
 }
@@ -247,6 +249,28 @@ fn playing_now(games: &[Playable]) -> Option<String> {
 
 pub fn is_running(g: &Game) -> bool {
     playing_now(&playables(std::slice::from_ref(g), &[])).is_some()
+}
+
+/// Counts play time for games added by hand, which no store does. Reports each full minute.
+pub fn clock(games: std::sync::Arc<std::sync::Mutex<Vec<Playable>>>, report: impl Fn(String) + Send + 'static) {
+    std::thread::spawn(move || {
+        let mut halves: std::collections::HashMap<String, u32> = Default::default();
+        loop {
+            std::thread::sleep(Duration::from_secs(30));
+            let list = games.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if list.is_empty() {
+                continue;
+            }
+            let running = programs();
+            for g in list.iter().filter(|g| pick(std::slice::from_ref(g), &running).is_some()) {
+                let n = halves.entry(g.id.clone()).or_default();
+                *n += 1;
+                if *n % 2 == 0 {
+                    report(g.id.clone());
+                }
+            }
+        }
+    });
 }
 
 fn pick(games: &[Playable], running: &[String]) -> Option<String> {
@@ -298,15 +322,18 @@ mod tests {
     fn running_games_are_recognised() {
         let games = [
             game("epic:1", "Epic Game", r"D:\Epic\Games\One", "com.epicgames.launcher://x"),
-            game("manual:x", "Mine", r"C:\Users\Me\Desktop", r"C:\Users\Me\Desktop\Mine.exe"),
+            Game { dir: None, ..game("manual:x", "Mine", "", r"C:\Users\Me\Desktop\Mine.exe") },
             game("epic:2", "Secret", r"D:\Epic\Games\Two", "x"),
             game("epic:3", "Whole drive", r"D:\", "x"),
+            Game { exe: Some(r"E:\G\Real\bin\Real.exe".into()), ..game("manual:y", "Shortcut", r"E:\G\Real", r"C:\Users\Me\Desktop\Real.lnk") },
         ];
         let list = playables(&games, &["epic:2".into()]);
         let on = |p: &str| pick(&list, &[p.to_lowercase()]);
         assert_eq!(on(r"D:\Epic\Games\One\Bin\Game.exe").as_deref(), Some("Epic Game"));
         assert_eq!(on(r"C:\Users\Me\Desktop\Mine.exe").as_deref(), Some("Mine"));
         assert_eq!(on(r"C:\Users\Me\Desktop\Other.exe"), None);
+        assert_eq!(on(r"E:\G\Real\bin\Real.exe").as_deref(), Some("Shortcut"));
+        assert_eq!(on(r"E:\G\Real\bin\Child.exe").as_deref(), Some("Shortcut"), "started by its launcher");
         assert_eq!(on(r"D:\Epic\Games\One More\Game.exe"), None);
         assert_eq!(on(r"D:\Epic\Games\Two\Secret.exe"), None, "hidden games stay private");
     }

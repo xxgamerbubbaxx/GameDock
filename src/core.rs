@@ -13,6 +13,8 @@ pub struct Game {
     pub store: String,
     pub steam_id: Option<String>,
     pub dir: Option<PathBuf>,
+    /// The program itself, when `launch` is only a shortcut to it.
+    pub exe: Option<PathBuf>,
     /// A program path or a store link such as `steam://rungameid/1`.
     pub launch: String,
     pub args: String,
@@ -65,9 +67,25 @@ pub struct State {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ManualGame {
     pub name: String,
     pub path: PathBuf,
+    /// The rest is found out by identify.rs or chosen by the person.
+    pub exe: Option<PathBuf>,
+    pub root: Option<PathBuf>,
+    pub size: u64,
+    /// The same game's number on Steam, used for artwork and news.
+    pub app: Option<String>,
+    pub cover: Option<PathBuf>,
+    pub minutes: u64,
+    pub checked: bool,
+}
+
+impl ManualGame {
+    pub fn id(&self) -> String {
+        format!("manual:{}", self.path.display()).to_lowercase()
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

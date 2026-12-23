@@ -85,8 +85,9 @@ fn load(net: &ureq::Agent, art: &Path, job: &Job) -> Option<ColorImage> {
             match std::fs::read(&kept) {
                 Ok(b) => b,
                 Err(_) => {
-                    let b = fetch(net, &format!("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{id}/{file}"))?;
-                    image::load_from_memory(&b).ok()?;
+                    let plain = format!("{ASSETS}steam/apps/{id}/{file}");
+                    let good = |b: &Vec<u8>| image::load_from_memory(b).is_ok();
+                    let b = fetch(net, &plain).filter(good).or_else(|| fetch(net, &steam_picture(net, id, file)?).filter(good))?;
                     let _ = std::fs::create_dir_all(art);
                     let _ = std::fs::write(&kept, &b);
                     b
@@ -103,6 +104,26 @@ fn load(net: &ureq::Agent, art: &Path, job: &Job) -> Option<ColorImage> {
     let size = [rgba.width() as usize, rgba.height() as usize];
     // Graphics cards refuse extreme sizes.
     (size[0] > 0 && size[1] > 0 && size[1] <= 4096).then(|| ColorImage::from_rgba_unmultiplied(size, &rgba))
+}
+
+const ASSETS: &str = "https://shared.fastly.steamstatic.com/store_item_assets/";
+
+/// Newer games keep their pictures under names that only Steam's catalog knows.
+fn steam_picture(net: &ureq::Agent, id: &str, file: &str) -> Option<String> {
+    let id: u64 = id.parse().ok()?;
+    let ask = format!("%7B%22ids%22:%5B%7B%22appid%22:{id}%7D%5D,%22context%22:%7B%22language%22:%22english%22,%22country_code%22:%22US%22%7D,%22data_request%22:%7B%22include_assets%22:true%7D%7D");
+    let text = net.get(format!("https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json={ask}")).call().ok()?.body_mut().read_to_string().ok()?;
+    let j: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let assets = &j["response"]["store_items"][0]["assets"];
+    let kind = match file {
+        "header.jpg" => "header",
+        "library_600x900.jpg" => "library_capsule",
+        "library_hero.jpg" => "library_hero",
+        _ => return None,
+    };
+    let (form, name) = (assets["asset_url_format"].as_str()?, assets[kind].as_str()?);
+    let url = format!("{ASSETS}{}", form.replace("${FILENAME}", name));
+    (!url.contains("..")).then_some(url)
 }
 
 fn fetch(net: &ureq::Agent, url: &str) -> Option<Vec<u8>> {

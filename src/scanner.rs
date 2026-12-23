@@ -26,12 +26,17 @@ pub fn scan(state: &State) -> Vec<Game> {
     });
     games.extend(others);
     games.extend(state.manual.iter().map(|m| Game {
-        id: format!("manual:{}", m.path.display()).to_lowercase(),
+        id: m.id(),
         name: m.name.clone(),
         store: "Added by you".into(),
         launch: m.path.display().to_string(),
-        // A shortcut sits on the desktop, not in the game's folder.
-        dir: m.path.parent().filter(|_| file_name(&m.path).to_lowercase().ends_with(".exe")).map(Path::to_path_buf),
+        exe: m.exe.clone(),
+        dir: m.root.clone(),
+        steam_id: m.app.clone(),
+        size: m.size,
+        minutes: m.minutes,
+        cover: m.cover.clone(),
+        header: m.cover.clone(),
         ..Default::default()
     }));
 

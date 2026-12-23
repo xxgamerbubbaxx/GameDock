@@ -47,6 +47,8 @@ pub mod icon {
     pub const NEWS: &str = "\u{E8A5}";
     pub const SPEED: &str = "\u{EC4A}";
     pub const LOOKS: &str = "\u{E790}";
+    pub const EDIT: &str = "\u{E70F}";
+    pub const PICTURE: &str = "\u{E8B9}";
     pub const FRIENDS: &str = "\u{E716}";
     pub const PERSON: &str = "\u{E77B}";
     pub const COPY: &str = "\u{E8C8}";

@@ -3,6 +3,7 @@
 use crate::catalog::{self, Origin, Page, Profile, Search, Sort};
 use crate::core::*;
 use crate::graphics::{self, Preset};
+use crate::identify::{self, Found, Match};
 use crate::news::{self, Feeds, News};
 use crate::friends::{self, Ask, Circle, Person, Report, code_text};
 use crate::installer::{self, Plan, Scan, Staging};
@@ -81,6 +82,19 @@ enum Dialog {
     /// Asks before something on the friends server that can't be undone.
     Sure { title: String, text: &'static str, yes: &'static str, ask: Ask },
     Surprise(String),
+    /// Name, artwork and match of a game added by hand.
+    Edit(Edit),
+}
+
+struct Edit {
+    id: String,
+    name: String,
+    app: Option<String>,
+    cover: Option<PathBuf>,
+    root: Option<PathBuf>,
+    /// None while Steam is being asked.
+    list: Option<Result<Vec<Match>, String>>,
+    ticket: u64,
 }
 
 enum Msg {
@@ -97,6 +111,11 @@ enum Msg {
     Friends(Report),
     Web(web::Event),
     News(String, News),
+    Inspected { path: PathBuf, fresh: bool, found: Found },
+    Matches(u64, Result<Vec<Match>, String>),
+    PickedCover(Option<PathBuf>),
+    PickedRoot(Option<PathBuf>),
+    Played(String),
     Graphics(Result<String, String>),
     Finished(Result<String, String>),
 }
@@ -136,6 +155,13 @@ enum Act {
     Run(PathBuf, &'static str),
     ForgetSites,
     LoadNews(String),
+    EditGame(String),
+    FindMatch,
+    Choose(Option<Match>),
+    PickCover,
+    NoCover,
+    PickRoot,
+    SaveEdit,
     Preset(String, Option<Preset>),
 }
 
@@ -180,6 +206,10 @@ pub struct App {
     friends_busy: bool,
     my_name: String,
     their_code: String,
+    /// Games added by hand, for the play time clock.
+    timed: Arc<Mutex<Vec<friends::Playable>>>,
+    /// Minutes that arrived while an install was busy with the saved state.
+    minutes: Vec<String>,
     web: Option<Web>,
     web_url: String,
     /// News per game with the time it arrived. None while it is on its way.
@@ -238,6 +268,8 @@ impl App {
             friends_busy: false,
             my_name: String::new(),
             their_code: String::new(),
+            timed: Default::default(),
+            minutes: vec![],
             web: None,
             web_url: String::new(),
             news: HashMap::new(),
@@ -251,6 +283,15 @@ impl App {
         };
         if updater::just_updated() && app.toast.is_none() {
             app.say(&cc.egui_ctx, format!("GameDock is now version {}.", updater::current()), GOOD);
+        }
+        let (tell, wake) = (app.send.clone(), cc.egui_ctx.clone());
+        friends::clock(app.timed.clone(), move |id| {
+            let _ = tell.send(Msg::Played(id));
+            wake.request_repaint();
+        });
+        // Games added before GameDock could recognise them, or while offline.
+        for m in app.saved.manual.iter().filter(|m| !m.checked) {
+            app.inspect(&cc.egui_ctx, m.path.clone(), false);
         }
         app.check_update(&cc.egui_ctx, false);
         app.scan(&cc.egui_ctx);
@@ -472,6 +513,18 @@ impl App {
 
     fn receive(&mut self, ctx: &Context) {
         self.pictures.receive(ctx);
+        if self.busy.is_none() && !self.minutes.is_empty() {
+            for id in std::mem::take(&mut self.minutes) {
+                self.edit_manual(ctx, &id, |m| m.minutes += 1);
+                self.change(ctx, |s| {
+                    s.played.insert(id.clone(), now());
+                });
+                if let Some(g) = self.games.iter_mut().find(|g| g.id == id) {
+                    g.minutes += 1;
+                    g.last_played = now();
+                }
+            }
+        }
         if self.busy.is_none() && self.dialog.is_none() {
             if let Some((game, file, site)) = self.caught.pop_front() {
                 self.check_mod(ctx, game, file, Some(site));
@@ -536,6 +589,58 @@ impl App {
                 }
                 Msg::Friends(r) => self.friends_news(ctx, r),
                 Msg::Web(e) => self.web_news(ctx, e),
+                Msg::Inspected { path, fresh, found } => {
+                    let id = ManualGame { path, ..Default::default() }.id();
+                    let (sure, name) = (found.sure.is_some(), found.name.clone());
+                    self.edit_manual(ctx, &id, |m| {
+                        (m.exe, m.root, m.size) = (found.exe, found.root, found.size);
+                        m.checked = found.asked;
+                        // Never replace a name or a match that someone chose.
+                        if m.app.is_none() {
+                            m.app = found.sure.map(|s| s.app);
+                            if fresh || sure {
+                                m.name = found.name;
+                            }
+                        }
+                    });
+                    self.scan(ctx);
+                    if fresh {
+                        self.busy = None;
+                        if sure {
+                            self.say(ctx, format!("Added {name}."), GOOD);
+                        } else {
+                            self.act(ctx, Act::EditGame(id));
+                        }
+                    }
+                }
+                Msg::Matches(ticket, list) => {
+                    if let Some(Dialog::Edit(e)) = &mut self.dialog {
+                        if e.ticket == ticket {
+                            e.list = Some(list);
+                        }
+                    }
+                }
+                Msg::PickedCover(file) => {
+                    self.picking = false;
+                    if let (Some(Dialog::Edit(e)), Some(f)) = (&mut self.dialog, file) {
+                        e.cover = Some(f);
+                    }
+                }
+                Msg::PickedRoot(dir) => {
+                    self.picking = false;
+                    match dir {
+                        Some(d) if identify::is_shared(&d) => {
+                            self.say(ctx, "That folder holds other things too. Pick the folder that belongs to this game alone.", BAD);
+                        }
+                        Some(d) => {
+                            if let Some(Dialog::Edit(e)) = &mut self.dialog {
+                                e.root = Some(d);
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                Msg::Played(id) => self.minutes.push(id),
                 Msg::News(id, n) => {
                     self.news.insert(id, Some((now(), n)));
                 }
@@ -563,9 +668,9 @@ impl App {
                         self.say(ctx, format!("{name} is already in your library."), DIM);
                         continue;
                     }
-                    self.change(ctx, |s| s.manual.push(ManualGame { name: name.clone(), path }));
-                    self.say(ctx, format!("Added {name}."), GOOD);
-                    self.scan(ctx);
+                    self.change(ctx, |s| s.manual.push(ManualGame { name: name.clone(), path: path.clone(), ..Default::default() }));
+                    self.busy = Some(format!("Finding out which game {name} is"));
+                    self.inspect(ctx, path, true);
                 }
                 Msg::PickedMod(game, Some(file)) => {
                     self.picking = false;
@@ -599,7 +704,34 @@ impl App {
         }
     }
 
+    fn inspect(&self, ctx: &Context, path: PathBuf, fresh: bool) {
+        let net = self.net.clone();
+        self.background(ctx, move || {
+            let found = identify::inspect(&net, &path);
+            Msg::Inspected { path, fresh, found }
+        });
+    }
+
+    fn find_match(&mut self, ctx: &Context) {
+        self.ticket += 1;
+        let (ticket, net) = (self.ticket, self.net.clone());
+        let Some(Dialog::Edit(e)) = &mut self.dialog else { return };
+        (e.list, e.ticket) = (None, ticket);
+        let words = e.name.clone();
+        self.background(ctx, move || Msg::Matches(ticket, identify::search(&net, &words)));
+    }
+
+    fn edit_manual(&mut self, ctx: &Context, id: &str, edit: impl FnOnce(&mut ManualGame)) {
+        self.change(ctx, |s| {
+            if let Some(m) = s.manual.iter_mut().find(|m| m.id() == id) {
+                edit(m);
+            }
+        });
+    }
+
     fn share_games(&self) {
+        let mine: Vec<Game> = self.games.iter().filter(|g| g.id.starts_with("manual:")).cloned().collect();
+        *self.timed.lock().unwrap_or_else(|e| e.into_inner()) = friends::playables(&mine, &[]);
         let _ = self.ask.send(Ask::Games(friends::playables(&self.games, &self.saved.hidden)));
     }
 
@@ -671,7 +803,7 @@ impl App {
                 self.say(ctx, if hidden { "Hidden. Find it under Hidden in the sidebar." } else { "Back in your library." }, GOOD);
             }
             Act::Forget(id) => {
-                self.change(ctx, |s| s.manual.retain(|m| format!("manual:{}", m.path.display()).to_lowercase() != id));
+                self.change(ctx, |s| s.manual.retain(|m| m.id() != id));
                 self.games.retain(|g| g.id != id);
                 self.show(ctx, View::Library);
             }
@@ -774,6 +906,57 @@ impl App {
                 if let Err(e) = open(&program.display().to_string(), args, program.parent()) {
                     self.say(ctx, format!("Couldn't start it. {e}"), BAD);
                 }
+            }
+            Act::EditGame(id) => {
+                let Some(m) = self.saved.manual.iter().find(|m| m.id() == id) else { return };
+                self.dialog = Some(Dialog::Edit(Edit { id, name: m.name.clone(), app: m.app.clone(), cover: m.cover.clone(), root: m.root.clone(), list: None, ticket: 0 }));
+                self.find_match(ctx);
+            }
+            Act::FindMatch => self.find_match(ctx),
+            Act::Choose(m) => {
+                if let Some(Dialog::Edit(e)) = &mut self.dialog {
+                    if let Some(m) = &m {
+                        e.name = m.name.clone();
+                    }
+                    e.app = m.map(|m| m.app);
+                }
+            }
+            Act::PickCover | Act::PickRoot if self.picking => {}
+            Act::PickRoot => {
+                self.picking = true;
+                self.background(ctx, || Msg::PickedRoot(rfd::FileDialog::new().set_title("Choose the game's own folder").pick_folder()));
+            }
+            Act::PickCover => {
+                self.picking = true;
+                self.background(ctx, || {
+                    let ask = rfd::FileDialog::new().set_title("Choose a picture for this game");
+                    Msg::PickedCover(ask.add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "gif"]).pick_file())
+                });
+            }
+            Act::NoCover => {
+                if let Some(Dialog::Edit(e)) = &mut self.dialog {
+                    e.cover = None;
+                }
+            }
+            Act::SaveEdit => {
+                let Some(Dialog::Edit(e)) = self.dialog.take() else { return };
+                let name = clean_name(&e.name);
+                self.edit_manual(ctx, &e.id, |m| {
+                    if !name.is_empty() {
+                        m.name = name;
+                    }
+                    (m.app, m.cover, m.root, m.checked) = (e.app, e.cover, e.root, true);
+                });
+                for kind in ["cover", "wide", "hero", "logo", "icon"] {
+                    self.pictures.forget(&format!("{kind}:{}", e.id));
+                }
+                self.news.remove(&e.id);
+                // The page keeps what it knew about the old name, so leave it.
+                if self.view == View::Game(e.id.clone()) {
+                    self.show(ctx, View::Library);
+                }
+                self.scan(ctx);
+                self.say(ctx, "Saved.", GOOD);
             }
             Act::LoadNews(id) => {
                 let Some(g) = self.game(&id).cloned() else { return };
@@ -1399,6 +1582,9 @@ impl App {
             let hint = if hidden { "Show in library" } else { "Hide from library" };
             if button(ui, if hidden { icon::SHOW } else { icon::HIDE }, "", Kind::Plain).on_hover_text(hint).clicked() {
                 acts.push(Act::Hide(g.id.clone()));
+            }
+            if g.id.starts_with("manual:") && button(ui, icon::EDIT, "Edit", Kind::Plain).on_hover_text("Change the name, picture or which game this is").clicked() {
+                acts.push(Act::EditGame(g.id.clone()));
             }
             if g.id.starts_with("manual:") && button(ui, icon::DELETE, "", Kind::Danger).on_hover_text("Take off the list. The game stays installed.").clicked() {
                 acts.push(Act::Forget(g.id.clone()));
@@ -2037,6 +2223,94 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------ games added by hand
+
+    fn edit_dialog(&mut self, ctx: &Context, acts: &mut Vec<Act>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(Dialog::Edit(e)) = &mut self.dialog else { return };
+        let frame = Frame::new().fill(SIDE).stroke(Stroke::new(1.0, LINE)).corner_radius(12.0).inner_margin(24.0);
+        let shown = Modal::new(Id::unique("edit")).frame(frame).backdrop_color(Color32::from_black_alpha(170)).show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.label(RichText::new("Which game is this?").font(title(21.0)));
+            ui.add(Label::new(RichText::new("Pick the right one to get its artwork, news, mods and graphics presets.").color(DIM)).wrap());
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let resp = look::field(ui, icon::EDIT, "game-name", &mut e.name, "Name of the game", 340.0, 80);
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                ui.add_space(8.0);
+                if button(ui, icon::SEARCH, "Search", Kind::Plain).clicked() || enter {
+                    acts.push(Act::FindMatch);
+                }
+            });
+            ui.add_space(4.0);
+            ScrollArea::vertical().max_height(230.0).auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let mut line = |ui: &mut Ui, label: &str, on: bool, act: Act| {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width() - 8.0, 34.0), Sense::click());
+                    ui.painter().rect_filled(rect, 6.0, if on || resp.hovered() { RAISED } else { CARD });
+                    let y = rect.center().y;
+                    if on {
+                        ui.painter().text(pos2(rect.left() + 12.0, y), Align2::LEFT_CENTER, icon::DONE, icons(14.0), ACCENT);
+                    }
+                    let text = clipped(ui.painter(), label, if on { bold(14.0) } else { body(14.0) }, INK, rect.width() - 50.0, 1);
+                    ui.painter().galley(pos2(rect.left() + 38.0, y - text.size().y / 2.0), text, INK);
+                    focus_ring(ui, &resp, rect);
+                    let name = label.to_string();
+                    resp.widget_info(move || WidgetInfo::labeled(Role::Button, true, &name));
+                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        acts.push(act);
+                    }
+                };
+                match &e.list {
+                    None => {
+                        ui.add_space(20.0);
+                        ui.vertical_centered(|ui| ui.add(Spinner::new().size(24.0).color(ACCENT)));
+                    }
+                    Some(Err(why)) => note(ui, icon::WARNING, BAD, why),
+                    Some(Ok(list)) => {
+                        for m in list {
+                            line(ui, &m.name, e.app.as_ref() == Some(&m.app), Act::Choose(Some(m.clone())));
+                        }
+                        line(ui, "None of these, just use the name above", e.app.is_none(), Act::Choose(None));
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if button(ui, icon::PICTURE, "Use my own picture", Kind::Plain).clicked() {
+                    acts.push(Act::PickCover);
+                }
+                if let Some(c) = &e.cover {
+                    if button(ui, icon::DELETE, "", Kind::Plain).on_hover_text("Go back to the normal artwork").clicked() {
+                        acts.push(Act::NoCover);
+                    }
+                    ui.add(Label::new(RichText::new(file_name(c)).color(DIM)).truncate());
+                }
+            });
+            ui.horizontal(|ui| {
+                if button(ui, icon::FOLDER, "Game folder", Kind::Plain).on_hover_text("Where mods for this game go").clicked() {
+                    acts.push(Act::PickRoot);
+                }
+                let place = e.root.as_ref().map_or("Not known. Mods can't be installed until you pick it.".into(), |r| r.display().to_string());
+                ui.add(Label::new(RichText::new(place).color(DIM)).truncate());
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if button(ui, icon::DONE, "Save", Kind::Primary).clicked() {
+                    acts.push(Act::SaveEdit);
+                }
+                if button(ui, "", "Cancel", Kind::Plain).clicked() {
+                    acts.push(Act::Close);
+                }
+            });
+        });
+        if shown.should_close() && acts.is_empty() {
+            acts.push(Act::Close);
+        }
+    }
+
     // ------------------------------------------------------------ surprise
 
     fn surprise_dialog(&mut self, ctx: &Context, acts: &mut Vec<Act>) {
@@ -2093,7 +2367,7 @@ impl App {
             return;
         }
         let shown = match &self.dialog {
-            None | Some(Dialog::Surprise(_)) => return,
+            None | Some(Dialog::Surprise(_) | Dialog::Edit(_)) => return,
             Some(Dialog::Sure { title: head, text, yes, ask }) => modal("sure").show(ctx, |ui| {
                 ui.set_width(420.0);
                 ui.label(RichText::new(head).font(title(21.0)));
@@ -2285,6 +2559,7 @@ impl eframe::App for App {
         });
         self.dialogs(&ctx, &mut acts);
         self.surprise_dialog(&ctx, &mut acts);
+        self.edit_dialog(&ctx, &mut acts);
         self.toast(&ctx);
         self.place_web(&ctx, frame);
         for a in acts {
@@ -2457,6 +2732,10 @@ mod shots {
                         Some(Dialog::Update) => self.act(ctx, Act::Update),
                         Some(Dialog::Sure { ask, .. }) => self.act(ctx, Act::Friends(ask)),
                         Some(Dialog::Surprise(id)) => self.act(ctx, Act::Play(id)),
+                        Some(Dialog::Edit(e)) => {
+                            self.dialog = Some(Dialog::Edit(e));
+                            self.act(ctx, Act::SaveEdit);
+                        }
                         None => eprintln!("no dialog to accept"),
                     },
                     "remove" => {
@@ -2498,6 +2777,28 @@ mod shots {
                     }
                     "surprise" => self.act(ctx, Act::Surprise),
                     "wait" => {}
+                    "addgame" => {
+                        let _ = self.send.send(Msg::PickedGame(Some(arg.into())));
+                    }
+                    "open" => {
+                        let id = self.games.iter().find(|g| g.id.starts_with("manual:") && g.name == arg).unwrap().id.clone();
+                        self.act(ctx, Act::Show(View::Game(id)));
+                    }
+                    "droptop" => {
+                        let View::Game(id) = self.view.clone() else { return };
+                        self.check_mod(ctx, id, arg.into(), None);
+                    }
+                    "edit" => {
+                        let View::Game(id) = self.view.clone() else { return };
+                        self.act(ctx, Act::EditGame(id));
+                    }
+                    "choose" => {
+                        let m = match &self.dialog {
+                            Some(Dialog::Edit(e)) => e.list.as_ref().unwrap().as_ref().unwrap()[arg.parse::<usize>().unwrap()].clone(),
+                            _ => return,
+                        };
+                        self.act(ctx, Act::Choose(Some(m)));
+                    }
                     other => panic!("unknown step {other}"),
                 }
                 return;
