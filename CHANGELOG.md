@@ -2,6 +2,11 @@
 
 GameDock shows these under Settings, and once after each update. Newest first.
 
+## 0.11.1
+- GameDock finds fan clients that were on your PC before GameDock was, and shows them with a Play button.
+- For clients you download from their makers' page, GameDock notices when the file is in your Downloads folder and offers to set it up.
+- Press I already have it to show GameDock where a client is.
+
 ## 0.11.0
 - Look after your fan clients in one place: install, update, play and remove them from GameDock.
 - GameDock tells you when a client it installed has a newer version. Update them all with one press.
