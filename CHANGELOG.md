@@ -2,6 +2,10 @@
 
 GameDock shows these under Settings, and once after each update. Newest first.
 
+## 0.10.2
+- Three more fan clients: S2x for Call of Duty: WWII, Kronos for Black Ops 7, and T6SP-Mod for the Black Ops II campaign.
+- GameDock now tells you when a client is still being tested, or isn't looked after anymore.
+
 ## 0.10.1
 - Every fan client has a Get client button. If you don't have the game yet, the cart button beside it takes you to its Steam page.
 - More fan clients: Call of Duty and United Offensive, Modern Warfare 2 Campaign Remastered, Battlefield 1, 4 and V, Infinite Warfare, H1-Mod for Modern Warfare Remastered, and XDefiant.
