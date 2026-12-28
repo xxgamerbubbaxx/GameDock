@@ -3,6 +3,7 @@
 mod account;
 mod app;
 mod catalog;
+mod clients;
 mod core;
 mod fps;
 mod free;

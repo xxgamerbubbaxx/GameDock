@@ -34,6 +34,8 @@ use std::sync::{Arc, Mutex};
 
 #[path = "extras.rs"]
 mod extras;
+#[path = "fans.rs"]
+mod fans;
 #[path = "more.rs"]
 mod more;
 #[cfg(feature = "dev")]
@@ -63,6 +65,8 @@ enum View {
     Space,
     /// Games from GameDock's maker.
     Shop,
+    /// Fan-made clients for older shooters.
+    Clients,
     #[cfg(feature = "dev")]
     Stock,
     #[cfg(feature = "dev")]
@@ -148,6 +152,8 @@ enum Dialog {
     Shot { file: PathBuf, game: Option<String> },
     /// Takes a game from GameDock's store off this PC.
     DropItem { id: String, name: String },
+    /// Asks before a fan-made client is downloaded.
+    Client(&'static str),
     /// Shown once after an update.
     WhatsNew,
 }
@@ -206,6 +212,10 @@ enum Msg {
     CopiedShot(Option<ColorImage>),
     Shop(Result<Vec<ShopItem>, String>),
     GotItem(Box<ShopItem>, Result<ManualGame, String>),
+    Clients(crate::clients::Status),
+    /// Where its program is, and whether the antivirus check was skipped.
+    ClientReady(&'static str, Result<(PathBuf, bool), String>),
+    ClientOpened(&'static str, Result<(), String>),
     Finished(Result<String, String>),
 }
 
@@ -311,6 +321,10 @@ enum Act {
     GetItem(Box<ShopItem>),
     Buy(String, String),
     DropItem(String),
+    LoadClients,
+    SetUpClient(&'static str),
+    PlayClient(&'static str),
+    ClientSite(&'static str),
 }
 
 pub struct App {
@@ -423,6 +437,7 @@ pub struct App {
     snap_from: Pos2,
     studio: Studio,
     more: more::Kept,
+    fans: fans::Fans,
     #[cfg(feature = "dev")]
     stock: stock::Stock,
     typed_code: String,
@@ -538,6 +553,7 @@ impl App {
             snap_from: Pos2::ZERO,
             studio: Studio::default(),
             more: Default::default(),
+            fans: Default::default(),
             #[cfg(feature = "dev")]
             stock: Default::default(),
             typed_code: String::new(),
@@ -1137,6 +1153,10 @@ impl App {
                 Msg::CopiedShot(None) => self.say(ctx, "That picture can't be read.", BAD),
                 Msg::Shop(result) => (self.more.shop, self.more.shop_busy) = (Some((now(), result)), false),
                 Msg::GotItem(item, result) => self.got_item(ctx, *item, result),
+                Msg::Clients(status) => (self.fans.status, self.fans.busy) = (Some((now(), status)), false),
+                Msg::ClientReady(id, result) => self.client_ready(ctx, id, result),
+                Msg::ClientOpened(name, Err(e)) => self.say(ctx, format!("Couldn't start {name}. {e}"), BAD),
+                Msg::ClientOpened(_, Ok(())) => {}
                 Msg::Finished(result) => {
                     self.busy = None;
                     self.newer_at = self.newer_at.min(ctx.input(|i| i.time) + 3.0);
@@ -1298,7 +1318,7 @@ impl App {
     fn act(&mut self, ctx: &Context, act: Act) {
         if let Some(why) = App::feature_of(&act).and_then(|f| self.off(f)) {
             // Pages that load by themselves show the reason on the page.
-            if !matches!(act, Act::LoadFree | Act::LoadNews(_) | Act::LoadShop | Act::FindShots) {
+            if !matches!(act, Act::LoadFree | Act::LoadNews(_) | Act::LoadShop | Act::LoadClients | Act::FindShots) {
                 self.say(ctx, why, BAD);
             }
             return;
@@ -1351,7 +1371,7 @@ impl App {
             Act::Link(url) => {
                 if catalog::host_of(&url).is_some() {
                     let game = if let View::Game(id) = &self.view { Some(id.clone()) } else { None };
-                    self.web_from = if self.view == View::Free { View::Free } else { View::Mods };
+                    self.web_from = if matches!(self.view, View::Free | View::Clients) { self.view.clone() } else { View::Mods };
                     self.web_url = url;
                     self.show(ctx, View::Web(game));
                 }
@@ -1424,6 +1444,7 @@ impl App {
             }
             Act::InGroup(..) | Act::KeepGroup { .. } | Act::DropGroup(_) | Act::Uninstall(_) | Act::FindShots | Act::PickShots | Act::DropShots(_) | Act::CopyShot(_)
             | Act::ShotAsPhoto(_) | Act::ShowFile(_) | Act::LoadShop | Act::GetItem(_) | Act::Buy(..) | Act::DropItem(_) => self.more_act(ctx, act),
+            Act::LoadClients | Act::SetUpClient(_) | Act::PlayClient(_) | Act::ClientSite(_) => self.fans_act(ctx, act),
             Act::Close => {
                 self.pictures.forget("bigshot:");
                 self.dialog = None;
@@ -1914,6 +1935,7 @@ impl App {
         }
         row(ui, icon::GAME, "Make a game", self.view == View::Maker, Act::Show(View::Maker));
         row(ui, icon::SHOP, "GameDock store", self.view == View::Shop, Act::Show(View::Shop));
+        row(ui, icon::FRIENDS, "Fan clients", self.view == View::Clients, Act::Show(View::Clients));
         row(ui, icon::GIFT, "Free games", self.view == View::Free, Act::Show(View::Free));
         row(ui, icon::CAMERA, "Screenshots", self.view == View::Shots, Act::Show(View::Shots));
         row(ui, icon::DRIVE, "Free up space", self.view == View::Space, Act::Show(View::Space));
@@ -3350,6 +3372,7 @@ impl App {
             let (label, to) = match &g {
                 Some(g) => (clip_text(&g.name, 26), View::Game(g.id.clone())),
                 None if self.web_from == View::Free => ("Free games".into(), View::Free),
+                None if self.web_from == View::Clients => ("Fan clients".into(), View::Clients),
                 None => ("Mods".into(), View::Mods),
             };
             if button(ui, icon::BACK, &label, Kind::Plain).clicked() {
@@ -3801,7 +3824,7 @@ impl App {
             return;
         }
         let shown = match &self.dialog {
-            None | Some(Dialog::Surprise(_) | Dialog::Edit(_) | Dialog::Account | Dialog::Findable | Dialog::Groups { .. } | Dialog::Group { .. } | Dialog::Shot { .. }) => return,
+            None | Some(Dialog::Surprise(_) | Dialog::Edit(_) | Dialog::Account | Dialog::Findable | Dialog::Groups { .. } | Dialog::Group { .. } | Dialog::Shot { .. } | Dialog::Client(_)) => return,
             Some(Dialog::DropItem { id, name }) => modal("drop-item").show(ctx, |ui| {
                 ui.set_width(420.0);
                 ui.label(RichText::new(format!("Take {name} off this PC?")).font(title(21.0)));
@@ -4128,6 +4151,7 @@ impl eframe::App for App {
             View::Shots => self.shots_page(ui, &mut acts),
             View::Space => self.space_page(ui, &mut acts),
             View::Shop => self.shop_page(ui, &mut acts),
+            View::Clients => self.clients_page(ui, &mut acts),
             #[cfg(feature = "dev")]
             View::Stock => self.stock.show(ui, &self.net, &self.data, &mut acts),
             #[cfg(feature = "dev")]
@@ -4159,6 +4183,7 @@ impl eframe::App for App {
         self.groups_dialog(&ctx, &mut acts);
         self.group_dialog(&ctx, &mut acts);
         self.shot_dialog(&ctx, &mut acts);
+        self.client_dialog(&ctx, &mut acts);
         self.toast(&ctx);
         self.place_web(&ctx, frame);
         self.pad_acts(&mut acts);
@@ -4402,6 +4427,7 @@ mod shots {
                         }
                         Some(Dialog::WhatsNew | Dialog::Groups { .. } | Dialog::Shot { .. }) => {}
                         Some(Dialog::DropItem { id, .. }) => self.act(ctx, Act::DropItem(id)),
+                        Some(Dialog::Client(id)) => self.act(ctx, Act::SetUpClient(id)),
                         Some(Dialog::Group { old, name, games, .. }) => {
                             self.act(ctx, Act::KeepGroup { old, name, games, stay: false });
                         }
@@ -4453,6 +4479,8 @@ mod shots {
                     "screens" => self.act(ctx, Act::Show(View::Shots)),
                     "space" => self.act(ctx, Act::Show(View::Space)),
                     "shop" => self.act(ctx, Act::Show(View::Shop)),
+                    "clients" => self.act(ctx, Act::Show(View::Clients)),
+                    "client" => self.dialog = Some(Dialog::Client(crate::clients::by_id(&arg).unwrap().id)),
                     #[cfg(feature = "dev")]
                     "stock" => self.act(ctx, Act::Show(View::Stock)),
                     #[cfg(feature = "dev")]
