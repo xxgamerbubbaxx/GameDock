@@ -2,6 +2,9 @@
 
 GameDock shows these under Settings, and once after each update. Newest first.
 
+## 0.10.1
+- More fan clients: Call of Duty and United Offensive, Modern Warfare 2 Campaign Remastered, Battlefield 1, 4 and V, Infinite Warfare, H1-Mod for Modern Warfare Remastered, and XDefiant.
+
 ## 0.10.0
 - Fan clients: play older Call of Duty, Battlefield and Star Wars Battlefront games on servers that fans keep going. Press Fan clients on the left.
 - See how many people are playing right now, for the clients that share it.
