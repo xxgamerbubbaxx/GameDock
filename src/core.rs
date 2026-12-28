@@ -99,6 +99,8 @@ pub struct State {
     pub shot_dirs: Vec<PathBuf>,
     /// What came from GameDock's own store, by its id there.
     pub shop: HashMap<String, crate::shop::Got>,
+    /// Fan-made clients that GameDock put on this PC, by id.
+    pub clients: HashMap<String, crate::clients::Got>,
     /// Set once this PC is part of a GameDock account. Then `friends_key` is that account's key too.
     pub account: Option<crate::account::Account>,
 }

@@ -178,6 +178,16 @@ pub fn save(from: &mut impl Read, to: &Path, total: u64, progress: &Progress) ->
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+pub fn hash_file(file: &Path) -> std::io::Result<String> {
+    let (mut f, mut hash, mut part) = (File::open(file)?, Sha256::new(), vec![0; 256 * 1024]);
+    loop {
+        match f.read(&mut part)? {
+            0 => return Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect()),
+            n => hash.update(&part[..n]),
+        }
+    }
+}
+
 /// Deletes a game that came from the store. Only ever its own folder.
 pub fn remove(data: &Path, id: &str) -> Result<(), String> {
     if !plain(id) || id.contains('.') {
@@ -201,16 +211,6 @@ pub use maker::*;
 #[cfg(feature = "dev")]
 mod maker {
     use super::*;
-
-    pub fn hash_file(file: &Path) -> std::io::Result<String> {
-        let (mut f, mut hash, mut part) = (File::open(file)?, Sha256::new(), vec![0; 256 * 1024]);
-        loop {
-            match f.read(&mut part)? {
-                0 => return Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect()),
-                n => hash.update(&part[..n]),
-            }
-        }
-    }
 
     /// Packs a game's folder into one file.
     pub fn pack(dir: &Path, to: &Path) -> Result<(), String> {

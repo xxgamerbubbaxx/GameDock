@@ -32,7 +32,7 @@ impl App {
             Act::Friends(ask) if !matches!(ask, Ask::Leave | Ask::Forget) => "friends",
             Act::LoadFree | Act::GetFree(_) => "free",
             Act::LoadShop | Act::GetItem(_) => "shop",
-            Act::LoadClients | Act::SetUpClient(_) => "clients",
+            Act::LoadClients | Act::SetUpClient(_) | Act::UpdateClients(_) => "clients",
             Act::FindShots => "shots",
             Act::LoadNews(_) => "news",
             Act::Preset(_, Some(_)) => "presets",
