@@ -157,6 +157,8 @@ enum Dialog {
     /// Everything that can be done with one that is set up.
     ManageClient(&'static str),
     DropClient(&'static str),
+    /// A client someone just downloaded.
+    Arrived(&'static str, PathBuf),
     /// Shown once after an update.
     WhatsNew,
 }
@@ -218,6 +220,10 @@ enum Msg {
     Clients(crate::clients::Status),
     ClientReady(&'static str, Result<crate::clients::Done, String>),
     ClientsUpdated(Vec<(&'static str, Result<crate::clients::Done, String>)>),
+    Hunted(crate::hunt::Places),
+    PickedClient(&'static str, Option<PathBuf>),
+    Arrived(&'static str, PathBuf),
+    Taken(&'static str, Result<crate::hunt::Taken, String>),
     ClientOpened(&'static str, Result<(), String>),
     Finished(Result<String, String>),
 }
@@ -331,6 +337,14 @@ enum Act {
     RemoveClient(&'static str),
     /// Shows where a client's program is.
     ClientFolder(&'static str),
+    /// Looks through this PC for clients that are on it already.
+    Hunt,
+    /// Lets someone point to a client.
+    PickClient(&'static str),
+    ForgetPick(&'static str),
+    /// Opens the makers' page and waits for the download.
+    Await(&'static str),
+    TakeClient(&'static str, PathBuf),
     ClientSite(&'static str),
 }
 
@@ -1162,6 +1176,10 @@ impl App {
                 Msg::GotItem(item, result) => self.got_item(ctx, *item, result),
                 Msg::Clients(status) => (self.fans.status, self.fans.busy) = (Some((now(), status)), false),
                 Msg::ClientReady(id, result) => self.client_ready(ctx, id, result),
+                Msg::Hunted(found) => self.hunted(ctx, found),
+                Msg::PickedClient(id, file) => self.picked_client(ctx, id, file),
+                Msg::Arrived(id, file) => self.client_arrived(id, file),
+                Msg::Taken(id, result) => self.client_taken(ctx, id, result),
                 Msg::ClientsUpdated(list) => self.clients_updated(ctx, list),
                 Msg::ClientOpened(name, Err(e)) => self.say(ctx, format!("Couldn't start {name}. {e}"), BAD),
                 Msg::ClientOpened(_, Ok(())) => {}
@@ -1452,7 +1470,8 @@ impl App {
             }
             Act::InGroup(..) | Act::KeepGroup { .. } | Act::DropGroup(_) | Act::Uninstall(_) | Act::FindShots | Act::PickShots | Act::DropShots(_) | Act::CopyShot(_)
             | Act::ShotAsPhoto(_) | Act::ShowFile(_) | Act::LoadShop | Act::GetItem(_) | Act::Buy(..) | Act::DropItem(_) => self.more_act(ctx, act),
-            Act::LoadClients | Act::SetUpClient(_) | Act::PlayClient(_) | Act::ClientSite(_) | Act::UpdateClients(_) | Act::RemoveClient(_) | Act::ClientFolder(_) => self.fans_act(ctx, act),
+            Act::LoadClients | Act::SetUpClient(_) | Act::PlayClient(_) | Act::ClientSite(_) | Act::UpdateClients(_) | Act::RemoveClient(_) | Act::ClientFolder(_)
+            | Act::Hunt | Act::PickClient(_) | Act::ForgetPick(_) | Act::Await(_) | Act::TakeClient(..) => self.fans_act(ctx, act),
             Act::Close => {
                 self.pictures.forget("bigshot:");
                 self.dialog = None;
@@ -3832,7 +3851,7 @@ impl App {
             return;
         }
         let shown = match &self.dialog {
-            None | Some(Dialog::Surprise(_) | Dialog::Edit(_) | Dialog::Account | Dialog::Findable | Dialog::Groups { .. } | Dialog::Group { .. } | Dialog::Shot { .. } | Dialog::Client(_) | Dialog::ManageClient(_) | Dialog::DropClient(_)) => return,
+            None | Some(Dialog::Surprise(_) | Dialog::Edit(_) | Dialog::Account | Dialog::Findable | Dialog::Groups { .. } | Dialog::Group { .. } | Dialog::Shot { .. } | Dialog::Client(_) | Dialog::ManageClient(_) | Dialog::DropClient(_) | Dialog::Arrived(..)) => return,
             Some(Dialog::DropItem { id, name }) => modal("drop-item").show(ctx, |ui| {
                 ui.set_width(420.0);
                 ui.label(RichText::new(format!("Take {name} off this PC?")).font(title(21.0)));
@@ -4193,6 +4212,8 @@ impl eframe::App for App {
         self.shot_dialog(&ctx, &mut acts);
         self.client_dialog(&ctx, &mut acts);
         self.manage_dialog(&ctx, &mut acts);
+        self.arrived_dialog(&ctx, &mut acts);
+        self.await_client(&ctx);
         self.toast(&ctx);
         self.place_web(&ctx, frame);
         self.pad_acts(&mut acts);
@@ -4439,6 +4460,7 @@ mod shots {
                         Some(Dialog::Client(id)) => self.act(ctx, Act::SetUpClient(id)),
                         Some(Dialog::DropClient(id)) => self.act(ctx, Act::RemoveClient(id)),
                         Some(Dialog::ManageClient(_)) => {}
+                        Some(Dialog::Arrived(id, file)) => self.act(ctx, Act::TakeClient(id, file)),
                         Some(Dialog::Group { old, name, games, .. }) => {
                             self.act(ctx, Act::KeepGroup { old, name, games, stay: false });
                         }
@@ -4491,6 +4513,7 @@ mod shots {
                     "space" => self.act(ctx, Act::Show(View::Space)),
                     "shop" => self.act(ctx, Act::Show(View::Shop)),
                     "clients" => self.act(ctx, Act::Show(View::Clients)),
+                    "await" => self.fans.wait_for(crate::clients::by_id(&arg).unwrap().id, ctx.input(|i| i.time)),
                     "manage" => self.dialog = Some(Dialog::ManageClient(crate::clients::by_id(&arg).unwrap().id)),
                     "drop-client" => self.dialog = Some(Dialog::DropClient(crate::clients::by_id(&arg).unwrap().id)),
                     "client" => self.dialog = Some(Dialog::Client(crate::clients::by_id(&arg).unwrap().id)),

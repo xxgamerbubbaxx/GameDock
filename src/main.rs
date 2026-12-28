@@ -11,6 +11,7 @@ mod freely;
 mod friends;
 mod gallery;
 mod graphics;
+mod hunt;
 mod identify;
 mod installer;
 mod look;

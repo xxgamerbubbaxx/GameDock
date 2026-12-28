@@ -101,6 +101,8 @@ pub struct State {
     pub shop: HashMap<String, crate::shop::Got>,
     /// Fan-made clients that GameDock put on this PC, by id.
     pub clients: HashMap<String, crate::clients::Got>,
+    /// Where other clients are, for ones people pointed to or downloaded themselves.
+    pub client_picks: HashMap<String, PathBuf>,
     /// Set once this PC is part of a GameDock account. Then `friends_key` is that account's key too.
     pub account: Option<crate::account::Account>,
 }

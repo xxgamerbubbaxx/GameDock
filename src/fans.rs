@@ -1,6 +1,7 @@
 //! The page with fan-made clients for older shooters.
 
 use super::*;
+use crate::hunt::{self, Places};
 use crate::clients::{self, CLIENTS, Client, Get as Way, Status};
 
 const FRESH: u64 = 60;
@@ -12,22 +13,46 @@ const LOOK: u64 = 15 * 60;
 pub struct Fans {
     pub status: Option<(u64, Status)>,
     pub busy: bool,
+    /// Something changed that the status doesn't show yet, even if a new one is on its way.
+    stale: bool,
     /// When newer versions were last looked for.
     checked: u64,
+    /// Clients that were on this PC already. None until GameDock has looked.
+    found: Option<Places>,
+    hunting: bool,
+    /// Someone pressed the button, so they get an answer.
+    asked: bool,
+    waiting: Option<Wait>,
+}
+
+/// A download from a makers' page that GameDock is waiting for.
+struct Wait {
+    id: &'static str,
+    since: std::time::SystemTime,
+    until: f64,
+    next: f64,
+    busy: bool,
+}
+
+impl Fans {
+    pub fn wait_for(&mut self, id: &'static str, time: f64) {
+        self.waiting = Some(Wait { id, since: std::time::SystemTime::now(), until: time + 3600.0, next: time, busy: false });
+    }
 }
 
 impl App {
     pub(super) fn fans_act(&mut self, ctx: &Context, act: Act) {
         match act {
             Act::LoadClients if !self.fans.busy => {
-                self.fans.busy = true;
+                (self.fans.busy, self.fans.stale) = (true, false);
                 let (net, data, games, got) = (self.net.clone(), self.data.clone(), self.games.clone(), self.saved.clients.clone());
+                let (picks, found) = (self.saved.client_picks.clone(), self.fans.found.clone().unwrap_or_default());
                 let newer = self.fans.status.as_ref().map(|s| s.1.newer.clone()).unwrap_or_default();
                 let check = now() > self.fans.checked + LOOK;
                 if check {
                     self.fans.checked = now();
                 }
-                self.background(ctx, move || Msg::Clients(clients::look(&net, &data, &games, &got, newer, check)));
+                self.background(ctx, move || Msg::Clients(clients::look(&net, &data, &games, &got, &picks, &found, newer, check)));
             }
             Act::SetUpClient(id) if self.busy.is_none() => {
                 self.dialog = None;
@@ -63,7 +88,7 @@ impl App {
                     Ok(()) => {
                         // One program can be the client of several games.
                         self.change(ctx, |s| s.clients.retain(|_, g| !g.files.iter().any(|f| got.files.iter().any(|o| o.path == f.path))));
-                        self.fans.status = None;
+                        self.look_again();
                         self.say(ctx, format!("{} is off your PC. Your game is as it was.", c.name), GOOD);
                     }
                     Err(e) => self.say(ctx, e, BAD),
@@ -86,12 +111,130 @@ impl App {
                     self.start_client(ctx, c, program);
                 }
             }
+            Act::Hunt if !self.fans.hunting => {
+                self.fans.hunting = true;
+                let games = self.games.clone();
+                self.background(ctx, move || Msg::Hunted(hunt::hunt(&games)));
+            }
+            Act::PickClient(id) if !self.picking => {
+                self.picking = true;
+                self.background(ctx, move || {
+                    let name = clients::by_id(id).map_or("the client", |c| c.name);
+                    Msg::PickedClient(id, rfd::FileDialog::new().set_title(format!("Choose the program that starts {name}")).add_filter("Programs and shortcuts", &["exe", "lnk"]).pick_file())
+                });
+            }
+            Act::ForgetPick(id) => {
+                self.dialog = None;
+                self.change(ctx, |s| drop(s.client_picks.remove(id)));
+                self.look_again();
+            }
+            Act::Await(id) => {
+                self.dialog = None;
+                if let Some(c) = clients::by_id(id) {
+                    self.fans.wait_for(c.id, ctx.input(|i| i.time));
+                    self.act(ctx, Act::ClientSite(c.site));
+                    self.say(ctx, format!("Download {} there. GameDock notices when it's in your Downloads folder.", c.name), GOOD);
+                }
+            }
+            Act::TakeClient(id, file) if self.busy.is_none() => {
+                self.dialog = None;
+                let Some(c) = clients::by_id(id) else { return };
+                self.busy = Some(format!("Setting up {}", c.name));
+                let data = self.data.clone();
+                self.background(ctx, move || Msg::Taken(id, hunt::take(&data, c, &file)));
+            }
             Act::ClientSite(url) => {
                 if let Err(e) = open(url, "", None) {
                     self.say(ctx, format!("Couldn't open the page. {e}"), BAD);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Looks again soon, because something changed.
+    fn look_again(&mut self) {
+        self.fans.stale = true;
+    }
+
+    pub(super) fn hunted(&mut self, ctx: &Context, found: Places) {
+        self.fans.hunting = false;
+        if std::mem::take(&mut self.fans.asked) {
+            let mut names: Vec<&str> = CLIENTS.iter().filter(|c| found.contains_key(c.id)).map(|c| c.name).collect();
+            names.dedup();
+            match names[..] {
+                [] => self.say(ctx, "I didn't find any clients. If you have one, press Get client on its game and then I already have it.", accent_color()),
+                _ => self.say(ctx, format!("On this PC: {}.", names.join(", ")), GOOD),
+            }
+        }
+        self.fans.found = Some(found);
+        self.look_again();
+    }
+
+    fn keep_pick(&mut self, ctx: &Context, id: &'static str, file: PathBuf) {
+        let same = clients::by_id(id).map(|c| c.get).filter(|w| matches!(w, Way::Keep(..)));
+        let ids: Vec<&str> = CLIENTS.iter().filter(|c| c.id == id || Some(c.get) == same).map(|c| c.id).collect();
+        self.change(ctx, |s| s.client_picks.extend(ids.into_iter().map(|i| (i.to_string(), file.clone()))));
+        self.look_again();
+    }
+
+    pub(super) fn picked_client(&mut self, ctx: &Context, id: &'static str, file: Option<PathBuf>) {
+        self.picking = false;
+        let (Some(c), Some(file)) = (clients::by_id(id), file) else { return };
+        self.dialog = None;
+        self.keep_pick(ctx, id, file);
+        self.say(ctx, format!("{} is on your list. Press Play to start it.", c.name), GOOD);
+    }
+
+    /// Looks in the Downloads folder now and then, after someone went to a makers' page.
+    pub(super) fn await_client(&mut self, ctx: &Context) {
+        let time = ctx.input(|i| i.time);
+        let free = self.dialog.is_none() && self.busy.is_none();
+        let Some(w) = &mut self.fans.waiting else { return };
+        if time > w.until {
+            self.fans.waiting = None;
+            return;
+        }
+        ctx.request_repaint_after_secs(3.0);
+        if w.busy || time < w.next || !free {
+            return;
+        }
+        (w.busy, w.next) = (true, time + 3.0);
+        let (id, since, send, ctx) = (w.id, w.since, self.send.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let file = hunt::downloads().and_then(|d| hunt::arrived(&d, id, since));
+            let _ = send.send(Msg::Arrived(id, file.unwrap_or_default()));
+            ctx.request_repaint();
+        });
+    }
+
+    /// An empty path means that it isn't there yet.
+    pub(super) fn client_arrived(&mut self, id: &'static str, file: PathBuf) {
+        let Some(w) = self.fans.waiting.as_mut().filter(|w| w.id == id) else { return };
+        w.busy = false;
+        if !file.as_os_str().is_empty() && self.dialog.is_none() && self.busy.is_none() {
+            self.fans.waiting = None;
+            self.dialog = Some(Dialog::Arrived(id, file));
+        }
+    }
+
+    pub(super) fn client_taken(&mut self, ctx: &Context, id: &'static str, result: Result<hunt::Taken, String>) {
+        self.busy = None;
+        let Some(c) = clients::by_id(id) else { return };
+        match result {
+            Ok(t) => {
+                let scan = if t.skipped { " Windows Defender couldn't scan it, so only go on if you trust it." } else { "" };
+                let color = if t.skipped { BAD } else { GOOD };
+                if let Some(program) = t.program {
+                    self.keep_pick(ctx, id, program.clone());
+                    self.start_client(ctx, c, program);
+                    self.say(ctx, format!("Opening {}. Follow its steps to finish.{scan}", c.name), color);
+                } else {
+                    self.act(ctx, Act::Folder(t.folder));
+                    self.say(ctx, format!("{} is unpacked, but it has no program that starts it by itself. Its makers' page says where the files go.{scan}", c.name), color);
+                }
+            }
+            Err(e) => self.say(ctx, e, BAD),
         }
     }
 
@@ -121,7 +264,7 @@ impl App {
                 }
                 let scan = if done.skipped { " Windows Defender couldn't scan it, so only go on if you trust it." } else { "" };
                 self.say(ctx, format!("{text}{scan}"), if done.skipped { BAD } else { GOOD });
-                self.fans.status = None;
+                self.look_again();
             }
             (_, Err(e)) => self.say(ctx, e, BAD),
             _ => {}
@@ -149,9 +292,7 @@ impl App {
         }
         // Looks again, because one update can count for several games.
         self.fans.checked = 0;
-        if let Some(s) = &mut self.fans.status {
-            s.0 = 0;
-        }
+        self.look_again();
     }
 
     /// Windows may ask a question first, so the window doesn't wait for it.
@@ -165,8 +306,11 @@ impl App {
 
     pub(super) fn clients_page(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
         let off = self.off("clients").is_some();
-        if self.fans.status.as_ref().is_none_or(|s| now() > s.0 + FRESH) && !self.fans.busy && !off && !self.scanning {
+        if (self.fans.stale || self.fans.status.as_ref().is_none_or(|s| now() > s.0 + FRESH)) && !self.fans.busy && !off && !self.scanning {
             acts.push(Act::LoadClients);
+        }
+        if self.fans.found.is_none() && !off && !self.scanning {
+            acts.push(Act::Hunt);
         }
         ScrollArea::vertical().id_salt("clients").auto_shrink(false).show(ui, |ui| {
             ui.set_max_width(ui.available_width() - 4.0);
@@ -175,6 +319,21 @@ impl App {
                 return;
             }
             ui.add(Label::new(RichText::new("Fans keep these older shooters going with their own servers. You need your own copy of the game. A green number is how many people are playing right now.").color(dim_color())).wrap());
+            ui.horizontal(|ui| {
+                if self.fans.hunting {
+                    ui.add(Spinner::new().size(18.0).color(accent_color()));
+                    ui.label(RichText::new("Looking for clients that are already on this PC").color(dim_color()));
+                } else if button(ui, icon::SEARCH, "Find clients on this PC", Kind::Plain).on_hover_text("Finds clients you had before GameDock. It only looks at file names, and nothing leaves this PC.").clicked() {
+                    self.fans.asked = true;
+                    acts.push(Act::Hunt);
+                }
+                if let Some(c) = self.fans.waiting.as_ref().and_then(|w| clients::by_id(w.id)) {
+                    ui.label(RichText::new(format!("Waiting for {} in your Downloads folder.", c.name)).color(accent_color()));
+                    if button(ui, "", "Stop waiting", Kind::Plain).clicked() {
+                        self.fans.waiting = None;
+                    }
+                }
+            });
             ui.add_space(6.0);
             let status = self.fans.status.as_ref().map(|s| s.1.clone()).unwrap_or_default();
             // Games that share a client only need it once.
@@ -268,7 +427,7 @@ impl App {
             return;
         } else if !direct {
             if button(ui, icon::OPEN, "Get client", Kind::Primary).on_hover_text(&site).clicked() {
-                acts.push(Act::ClientSite(c.site));
+                acts.push(Act::Ask(Dialog::Client(c.id)));
             }
         } else if button(ui, icon::DOWNLOAD, "Get client", Kind::Primary).on_hover_text(format!("Downloads {}{warning}", c.name)).clicked() {
             acts.push(Act::Ask(Dialog::Client(c.id)));
@@ -287,14 +446,18 @@ impl App {
     pub(super) fn client_dialog(&self, ctx: &Context, acts: &mut Vec<Act>) {
         let Some(Dialog::Client(id)) = &self.dialog else { return };
         let Some(c) = clients::by_id(id).filter(|_| self.busy.is_none()) else { return };
-        let Some(url) = c.get.urls().first().copied() else { return };
+        let own = self.fans.status.as_ref().is_none_or(|s| s.1.own.contains_key(c.id));
+        let url = c.get.urls().first().copied().filter(|_| gets_here(c.get, own));
         let shown = Modal::new(Id::unique("client"))
             .frame(Frame::new().fill(side_color()).stroke(Stroke::new(1.0, line_color())).corner_radius(12.0).inner_margin(24.0))
             .backdrop_color(Color32::from_black_alpha(170))
             .show(ctx, |ui| {
                 ui.set_width(460.0);
                 ui.label(RichText::new(format!("Get {}?", c.name)).font(title(21.0)));
-                ui.add(Label::new(format!("GameDock downloads it from {}, scans it with Windows Defender and {}", more::web_name(url), if matches!(c.get, Way::Files(..)) { "installs it." } else { "opens it. Then follow its own steps." })).wrap());
+                ui.add(Label::new(match url {
+                    Some(url) => format!("GameDock downloads it from {}, scans it with Windows Defender and {}", more::web_name(url), if matches!(c.get, Way::Files(..)) { "installs it." } else { "opens it. Then follow its own steps." }),
+                    None => format!("You download this one from its makers' page at {}. GameDock waits for it in your Downloads folder, scans it with Windows Defender and asks before it does anything.", more::web_name(c.site)),
+                }).wrap());
                 ui.add_space(4.0);
                 ui.add(Label::new(format!("Fans made {}. It isn't from the makers of {} or of GameDock, and it may stop working if they object to it.", c.name, c.game)).wrap());
                 if let Some(w) = c.warning() {
@@ -306,19 +469,26 @@ impl App {
                 }
                 ui.add_space(4.0);
                 ui.add(Label::new("If it asks you to make an account, use a password you don't use anywhere else.").wrap());
-                if self.fans.status.as_ref().is_some_and(|s| !s.1.own.contains_key(c.id)) {
+                if !own {
                     ui.add_space(4.0);
                     ui.add(Label::new(format!("{} isn't on this PC. You need your own copy before you can play.", c.short())).wrap());
                 }
-                if c.get.needs_game() {
+                if c.get.needs_game() && url.is_some() {
                     ui.add_space(4.0);
                     let back = if matches!(c.get, Way::SetupInGame(..)) { "" } else { " GameDock keeps a copy of any file it replaces and puts it back when you remove the client." };
                     ui.add(Label::new(format!("It goes in the game's own folder, because it only works from there.{back}")).wrap());
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if button(ui, icon::DOWNLOAD, "Get it", Kind::Primary).clicked() {
-                        acts.push(Act::SetUpClient(c.id));
+                    if url.is_some() {
+                        if button(ui, icon::DOWNLOAD, "Get it", Kind::Primary).clicked() {
+                            acts.push(Act::SetUpClient(c.id));
+                        }
+                    } else if button(ui, icon::OPEN, "Open its page", Kind::Primary).clicked() {
+                        acts.push(Act::Await(c.id));
+                    }
+                    if button(ui, icon::FOLDER, "I already have it", Kind::Plain).on_hover_text("Choose the program that starts it").clicked() {
+                        acts.push(Act::PickClient(c.id));
                     }
                     if button(ui, "", "Not now", Kind::Plain).clicked() {
                         acts.push(Act::Close);
@@ -342,6 +512,11 @@ impl App {
         let Some(c) = clients::by_id(id).filter(|_| self.busy.is_none()) else { return };
         let got = clients::removable(&self.data, c, self.saved.clients.get(id));
         let newer = self.fans.status.as_ref().is_some_and(|s| s.1.newer.contains(id));
+        let place = self.fans.status.as_ref().and_then(|s| s.1.ready.get(id)).cloned().unwrap_or_default();
+        let picked = self.saved.client_picks.contains_key(id);
+        // One that GameDock didn't set up is not its to change.
+        let got = got.filter(|g| g.files.iter().any(|f| f.path == place) || matches!(c.get, Way::Files(..)));
+        let installer = matches!(c.get, Way::Setup(..) | Way::SetupInGame(..));
         let others = CLIENTS.iter().filter(|o| o.id != c.id && o.get == c.get && matches!(c.get, Way::Keep(..))).map(|o| o.short()).collect::<Vec<_>>().join(", ");
         let shown = Modal::new(Id::unique("manage-client"))
             .frame(Frame::new().fill(side_color()).stroke(Stroke::new(1.0, line_color())).corner_radius(12.0).inner_margin(24.0))
@@ -367,8 +542,9 @@ impl App {
                     return;
                 }
                 ui.label(RichText::new(format!("{} for {}", c.name, c.short())).font(title(21.0)));
-                let state = if newer { "There's a newer version." } else if got.is_some() { "GameDock looks for newer versions. Many clients also update themselves when they start." } else { "It updates itself when it starts." };
+                let state = if newer { "There's a newer version." } else if picked { "You showed GameDock where this one is. It isn't GameDock's to update or remove." } else if got.is_none() && !installer { "This one was already on your PC, so GameDock leaves updating and removing it to you." } else if got.is_some() { "GameDock looks for newer versions. Many clients also update themselves when they start." } else { "It updates itself when it starts." };
                 ui.add(Label::new(RichText::new(state).color(dim_color())).wrap());
+                ui.add(Label::new(RichText::new(place.display().to_string()).color(dim_color()).font(body(12.0))).wrap());
                 if let Some(w) = c.warning() {
                     ui.add_space(4.0);
                     ui.add(Label::new(w).wrap());
@@ -391,14 +567,52 @@ impl App {
                         if button(ui, icon::DELETE, "Remove", Kind::Danger).clicked() {
                             acts.push(Act::Ask(Dialog::DropClient(c.id)));
                         }
-                    } else if button(ui, icon::DELETE, "Uninstall in Windows", Kind::Plain).on_hover_text(format!("Look for {} in the list and press Uninstall", c.name)).clicked() {
+                    } else if picked {
+                        if button(ui, icon::DELETE, "Forget it", Kind::Plain).on_hover_text("Only takes it off this list. The file stays.").clicked() {
+                            acts.push(Act::ForgetPick(c.id));
+                        }
+                    } else if installer && button(ui, icon::DELETE, "Uninstall in Windows", Kind::Plain).on_hover_text(format!("Look for {} in the list and press Uninstall", c.name)).clicked() {
                         acts.push(Act::ClientSite("ms-settings:appsfeatures"));
                     }
                 });
                 ui.add_space(6.0);
-                if button(ui, "", "Close", Kind::Plain).clicked() {
-                    acts.push(Act::Close);
-                }
+                ui.horizontal(|ui| {
+                    if button(ui, "", "Close", Kind::Plain).clicked() {
+                        acts.push(Act::Close);
+                    }
+                    if button(ui, icon::SEARCH, "Use another copy", Kind::Plain).clicked() {
+                        acts.push(Act::PickClient(c.id));
+                    }
+                });
+            });
+        if shown.should_close() {
+            acts.push(Act::Close);
+        }
+    }
+}
+
+impl App {
+    pub(super) fn arrived_dialog(&self, ctx: &Context, acts: &mut Vec<Act>) {
+        let Some(Dialog::Arrived(id, file)) = &self.dialog else { return };
+        let Some(c) = clients::by_id(id).filter(|_| self.busy.is_none()) else { return };
+        let shown = Modal::new(Id::unique("arrived-client"))
+            .frame(Frame::new().fill(side_color()).stroke(Stroke::new(1.0, line_color())).corner_radius(12.0).inner_margin(24.0))
+            .backdrop_color(Color32::from_black_alpha(170))
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(RichText::new(format!("Is this {}?", c.name)).font(title(21.0)));
+                ui.add(Label::new(format!("{} just arrived in your Downloads folder. GameDock can scan it with Windows Defender, put a copy in its own folder and open it.", file_name(file))).wrap());
+                ui.add_space(4.0);
+                ui.add(Label::new("Only go on if you got it from its makers' page.").wrap());
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if button(ui, icon::DONE, "Yes, set it up", Kind::Primary).clicked() {
+                        acts.push(Act::TakeClient(c.id, file.clone()));
+                    }
+                    if button(ui, "", "No", Kind::Plain).clicked() {
+                        acts.push(Act::Close);
+                    }
+                });
             });
         if shown.should_close() {
             acts.push(Act::Close);

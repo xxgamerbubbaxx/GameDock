@@ -150,7 +150,7 @@ pub struct Status {
     pub newer: HashSet<&'static str>,
 }
 
-fn owned<'a>(c: &Client, games: &'a [Game]) -> Option<&'a Game> {
+pub fn owned<'a>(c: &Client, games: &'a [Game]) -> Option<&'a Game> {
     let name = |n: &str| normalize(&clean_name(n));
     // Today's Call of Duty app has the same name as the first game, so that one is known by its program.
     let first = |g: &Game| c.id != "cod1" || g.dir.as_ref().is_some_and(|d| d.join("CoDMP.exe").is_file());
@@ -188,7 +188,7 @@ fn find(data: &Path, c: &Client, game: Option<&Game>, links: &[PathBuf]) -> Opti
     file.is_file().then_some(file)
 }
 
-fn shortcuts() -> Vec<PathBuf> {
+pub fn shortcuts() -> Vec<PathBuf> {
     let mut out = vec![];
     let mut dirs: Vec<(PathBuf, u8)> =
         ["APPDATA", "PROGRAMDATA"].iter().filter_map(std::env::var_os).map(|d| (PathBuf::from(d).join(r"Microsoft\Windows\Start Menu\Programs"), 0)).collect();
@@ -205,13 +205,18 @@ fn shortcuts() -> Vec<PathBuf> {
     out
 }
 
-/// `newer` is what was found last time. It is looked up again when `check` is set.
-pub fn look(net: &ureq::Agent, data: &Path, games: &[Game], got: &HashMap<String, Got>, newer: HashSet<&'static str>, check: bool) -> Status {
+/// `picks` are chosen by the person and `hunted` were found on this PC. `newer` is what was found
+/// last time, and is looked up again when `check` is set.
+#[allow(clippy::too_many_arguments)]
+pub fn look(net: &ureq::Agent, data: &Path, games: &[Game], got: &HashMap<String, Got>, picks: &HashMap<String, PathBuf>, hunted: &HashMap<&'static str, PathBuf>, newer: HashSet<&'static str>, check: bool) -> Status {
     let links = shortcuts();
     let mut s = Status { players: players(net), ..Default::default() };
     for c in &CLIENTS {
         let game = owned(c, games);
-        if let Some(p) = find(data, c, game, &links) {
+        // What someone picked goes first, then what GameDock set up, then what was there already.
+        let picked = picks.get(c.id).filter(|p| p.is_file()).cloned();
+        let hunted = || hunted.get(c.id).filter(|p| p.is_file()).cloned();
+        if let Some(p) = picked.or_else(|| find(data, c, game, &links)).or_else(hunted) {
             s.ready.insert(c.id, p);
         }
         if let Some(g) = game {
@@ -486,7 +491,7 @@ fn put_all(data: &Path, id: &str, name: &str, items: &[(PathBuf, PathBuf)], old:
 /// What GameDock can take away again. Installers have their own way out.
 pub fn removable(data: &Path, c: &Client, got: Option<&Got>) -> Option<Got> {
     match (c.get, got) {
-        (Get::Keep(_, file), _) => Some(Got { files: vec![Put { path: folder(data).join(file), ..Default::default() }], ..Default::default() }),
+        (Get::Keep(_, file), _) if folder(data).join(file).is_file() => Some(Got { files: vec![Put { path: folder(data).join(file), ..Default::default() }], ..Default::default() }),
         (Get::InGame(..) | Get::Files(..), Some(g)) if !g.files.is_empty() => Some(g.clone()),
         _ => None,
     }
@@ -689,7 +694,7 @@ mod tests {
     fn only_what_gamedock_put_there_can_be_removed() {
         let data = Path::new(r"C:\d");
         let got = Got { files: vec![Put::default()], ..Default::default() };
-        assert!(removable(data, by_id("bo2").unwrap(), None).is_some());
+        assert!(removable(data, by_id("bo2").unwrap(), None).is_none(), "someone else put it on this PC");
         assert!(removable(data, by_id("bo3").unwrap(), None).is_none() && removable(data, by_id("bo3").unwrap(), Some(&got)).is_some());
         assert!(removable(data, by_id("mw2").unwrap(), Some(&got)).is_none(), "its installer has its own way out");
     }
