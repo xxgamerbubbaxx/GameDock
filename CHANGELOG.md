@@ -3,6 +3,7 @@
 GameDock shows these under Settings, and once after each update. Newest first.
 
 ## 0.10.1
+- Every fan client has a Get client button. If you don't have the game yet, the cart button beside it takes you to its Steam page.
 - More fan clients: Call of Duty and United Offensive, Modern Warfare 2 Campaign Remastered, Battlefield 1, 4 and V, Infinite Warfare, H1-Mod for Modern Warfare Remastered, and XDefiant.
 
 ## 0.10.0
