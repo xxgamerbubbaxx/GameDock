@@ -17,7 +17,7 @@ pub struct Client {
     pub game: &'static str,
     /// The client's own name.
     pub name: &'static str,
-    /// The game's numbers on Steam. The first one has the poster and the store page.
+    /// The game's numbers on Steam. The first one has the poster and the store page. Empty when Steam never had it.
     pub steam: &'static [&'static str],
     pub site: &'static str,
     pub get: Get,
@@ -38,25 +38,45 @@ pub enum Get {
 const PLUTONIUM: Get = Get::Keep("https://cdn.plutonium.pw/updater/plutonium.exe", "plutonium.exe");
 const ALTERWARE: Get = Get::InGame("https://github.com/alterware/alterware-launcher/releases/latest/download/alterware-launcher.exe", "alterware-launcher.exe");
 
+/// One launcher for Battlefield 1 and V.
+const DISPATCH: Get = Get::Keep("https://cdn.marne.io/dispatch/releases/1.0.0/Dispatch.exe", "Dispatch.exe");
+
 const fn client(id: &'static str, game: &'static str, name: &'static str, steam: &'static [&'static str], site: &'static str, get: Get) -> Client {
     Client { id, game, name, steam, site, get }
 }
 
-pub const CLIENTS: [Client; 13] = [
+/// Left out on purpose: clients whose makers can't be traced, and ones that hand out the game's own files.
+pub const CLIENTS: [Client; 22] = [
+    client("cod1", "Call of Duty", "CoDExtended", &["2620"], "https://github.com/xtnded/codextended-client", Get::Site),
+    client("uo", "Call of Duty: United Offensive", "CoDUO+", &["2640"], "https://github.com/coduoplus/coduoplus", Get::Site),
     client("cod2", "Call of Duty 2", "CoD2x", &["2630"], "https://cod2x.me/", Get::Site),
     client("cod4", "Call of Duty 4: Modern Warfare", "CoD4x", &["7940"], "https://cod4x.ovh/", Get::Site),
     client("waw", "Call of Duty: World at War", "Plutonium", &["10090"], "https://plutonium.pw/", PLUTONIUM),
+    client("mw2cr", "Call of Duty: Modern Warfare 2 Campaign Remastered", "H2-Mod", &[], "https://github.com/alicealys/h2-mod", Get::InGame("https://h2-mod.alicent.cat/data/h2-mod.exe", "h2-mod.exe")),
     client("mw2", "Call of Duty: Modern Warfare 2", "IW4x", &["10180", "10190"], "https://iw4x.io/", Get::Setup("https://cdn.iw4x.io/xi/win/xi-win-Setup.exe", "iw4x-setup.exe", &["iw4x"])),
     client("bo1", "Call of Duty: Black Ops", "Plutonium", &["42700", "42710"], "https://plutonium.pw/", PLUTONIUM),
     client("bf3", "Battlefield 3", "Venice Unleashed", &["1238820"], "https://veniceunleashed.net/", Get::Setup("https://veniceunleashed.net/files/vu.exe", "vu-setup.exe", &["venice unleashed", "vu"])),
     client("mw3", "Call of Duty: Modern Warfare 3", "Plutonium", &["42680", "42690"], "https://plutonium.pw/", PLUTONIUM),
     client("bo2", "Call of Duty: Black Ops II", "Plutonium", &["202970", "202990", "212910"], "https://plutonium.pw/", PLUTONIUM),
+    client("bf4", "Battlefield 4", "Warsaw Revamped", &["1238860"], "https://warsaw.gg/", Get::Site),
     client("ghosts", "Call of Duty: Ghosts", "AlterWare", &["209160", "209170"], "https://alterware.dev/", ALTERWARE),
     client("aw", "Call of Duty: Advanced Warfare", "AlterWare", &["209650", "209660"], "https://alterware.dev/", ALTERWARE),
     client("bo3", "Call of Duty: Black Ops III", "T7x", &["311210"], "https://alterware.dev/", Get::InGame("https://master.bo3.eu/t7x/t7x.exe", "t7x.exe")),
-    client("mwr", "Call of Duty: Modern Warfare Remastered", "HorizonMW", &["393080", "393100"], "https://horizonmw.org/", Get::Site),
+    client("bf1", "Battlefield 1", "Marne", &["1238840"], "https://marne.io/", DISPATCH),
+    client("iw", "Call of Duty: Infinite Warfare", "IW7-Mod", &["292730", "292880"], "https://auroramod.dev/", Get::InGame("https://github.com/auroramod/iw7-mod/releases/latest/download/iw7-mod.exe", "iw7-mod.exe")),
+    client("mwr", "Call of Duty: Modern Warfare Remastered", "H1-Mod", &["393080", "393100"], "https://auroramod.dev/", Get::InGame("https://github.com/auroramod/h1-mod/releases/latest/download/h1-mod.exe", "h1-mod.exe")),
+    client("hmw", "Call of Duty: Modern Warfare Remastered", "HorizonMW", &["393080", "393100"], "https://horizonmw.org/", Get::Site),
     client("swbf2", "STAR WARS Battlefront II", "KYBER", &["1237950"], "https://kyber.gg/", Get::Site),
+    client("bfv", "Battlefield V", "Tonga", &["1238810"], "https://marne.io/", DISPATCH),
+    client("xdefiant", "XDefiant", "BattleCat", &[], "https://github.com/BattleCat-Team", Get::Site),
 ];
+
+impl Client {
+    /// The game's name without the part that most of them share.
+    pub fn short(&self) -> &'static str {
+        self.game.strip_prefix("Call of Duty: ").unwrap_or(self.game)
+    }
+}
 
 pub fn by_id(id: &str) -> Option<&'static Client> {
     CLIENTS.iter().find(|c| c.id == id)
@@ -75,11 +95,15 @@ pub struct Status {
 
 fn owned<'a>(c: &Client, games: &'a [Game]) -> Option<&'a Game> {
     let name = |n: &str| normalize(&clean_name(n));
+    // Today's Call of Duty app has the same name as the first game, so that one is known by its program.
+    let first = |g: &Game| c.id != "cod1" || g.dir.as_ref().is_some_and(|d| d.join("CoDMP.exe").is_file());
+    // Clients can't work with the copies Xbox installs.
+    let by_name = |g: &&Game| g.steam_id.is_none() && g.store != "Xbox" && name(&g.name) == name(c.game) && first(g);
     games
         .iter()
         .find(|g| g.steam_id.as_deref().is_some_and(|s| c.steam.contains(&s)))
         // Two games are called Battlefront II and Modern Warfare 2 and 3 have remakes, so Steam's number wins when there is one.
-        .or_else(|| games.iter().find(|g| g.steam_id.is_none() && name(&g.name) == name(c.game)))
+        .or_else(|| games.iter().find(by_name))
 }
 
 fn folder(data: &Path) -> PathBuf {
@@ -167,7 +191,7 @@ fn iw4x(j: &Value) -> Vec<(&'static str, u64)> {
 }
 
 fn alterware(j: &Value) -> Vec<(&'static str, u64)> {
-    [("ghosts", "iw6"), ("aw", "s1"), ("bo3", "t7")].into_iter().filter_map(|(id, key)| Some((id, j[key]["players"].as_u64()?))).collect()
+    [("ghosts", "iw6"), ("aw", "s1"), ("iw", "iw7"), ("bo3", "t7")].into_iter().filter_map(|(id, key)| Some((id, j[key]["players"].as_u64()?))).collect()
 }
 
 /// Bots and stuck connections are in this list too. Their delay is 0, 999, or the same for all of
@@ -238,7 +262,7 @@ mod tests {
     #[test]
     fn every_client_is_complete() {
         for (i, c) in CLIENTS.iter().enumerate() {
-            assert!(CLIENTS[..i].iter().all(|o| o.id != c.id) && !c.steam.is_empty() && c.site.starts_with("https://"));
+            assert!(CLIENTS[..i].iter().all(|o| o.id != c.id) && c.site.starts_with("https://"));
             if let Get::Keep(url, file) | Get::InGame(url, file) | Get::Setup(url, file, _) = c.get {
                 assert!(url.starts_with("https://") && file.ends_with(".exe") && !file.contains(['/', '\\']), "{}", c.id);
             }
@@ -252,6 +276,17 @@ mod tests {
         assert_eq!(owned(mw2, &games[..1]).map(|g| &g.id), None, "the newer game with the same name");
         assert_eq!(owned(mw2, &games).unwrap().id, "manual:a");
         assert_eq!(owned(mw2, &[game("steam:10190", "MW2 Multiplayer", Some("10190"))]).unwrap().id, "steam:10190");
+        let cod1 = by_id("cod1").unwrap();
+        assert!(owned(cod1, &[game("x", "Call of Duty®", None)]).is_none(), "today's app, not the first game");
+        assert!(owned(cod1, &[game("steam:2620", "Call of Duty® (2003)", Some("2620"))]).is_some());
+        let dir = std::env::temp_dir().join(format!("gamedock-cod1-{}", installer::unique()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("CoDMP.exe"), "MZ").unwrap();
+        assert!(owned(cod1, &[Game { dir: Some(dir.clone()), ..game("x", "Call of Duty", None) }]).is_some());
+        fs::remove_dir_all(dir).unwrap();
+        assert!(owned(by_id("iw").unwrap(), &[Game { store: "Xbox".into(), ..game("x", "Call of Duty: Infinite Warfare", None) }]).is_none());
+        let mw2cr = [game("x", "Call of Duty®: Modern Warfare® 2 Campaign Remastered", None)];
+        assert!(owned(by_id("mw2cr").unwrap(), &mw2cr).is_some() && owned(mw2, &mw2cr).is_none());
         assert!(owned(by_id("bf3").unwrap(), &[game("x", "Battlefield™ 3", None)]).is_some());
     }
 
@@ -309,6 +344,6 @@ mod tests {
     fn live_player_counts() {
         let p = players(&crate::catalog::agent());
         println!("{p:?}");
-        assert_eq!(p.len(), 9);
+        assert_eq!(p.len(), 10);
     }
 }

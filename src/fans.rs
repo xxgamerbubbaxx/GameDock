@@ -114,12 +114,14 @@ impl App {
         ui.painter().rect(rect, 8.0, card_color(), Stroke::new(1.0, line_color()), StrokeKind::Inside);
         let spot = Rect::from_min_size(rect.min, vec2(width, art));
         let round = CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 };
-        let poster = Source::Steam { id: c.steam[0].into(), file: "library_600x900.jpg" };
-        match self.pictures.get(&format!("client:{}", c.id), 400, || Some(poster)) {
+        let poster = c.steam.first().map(|id| Source::Steam { id: id.to_string(), file: "library_600x900.jpg" });
+        match self.pictures.get(&format!("client:{}", c.id), 400, || poster) {
             Some(t) => picture(ui, &t, spot, round, 0.5),
             None => {
                 ui.painter().rect_filled(spot, round, raised_color());
-                ui.painter().text(spot.center(), Align2::CENTER_CENTER, icon::GAME, icons(art * 0.2), dim_color());
+                let name = clipped(ui.painter(), c.short(), title(20.0), ink_color(), width - 24.0, 5);
+                ui.painter().text(spot.center() - vec2(0.0, name.size().y / 2.0 + 10.0), Align2::CENTER_BOTTOM, icon::GAME, icons(art * 0.14), dim_color());
+                ui.painter().galley(pos2(spot.left() + 12.0, spot.center().y - name.size().y / 2.0), name, ink_color());
             }
         }
         if let Some(n) = status.players.get(c.id) {
@@ -131,7 +133,7 @@ impl App {
             ui.interact(tag, Id::unique(("players", c.id)), Sense::hover()).on_hover_text(format!("{} playing right now", thousands(*n)));
         }
         let (x, room) = (rect.left() + 10.0, width - 20.0);
-        let name = clipped(ui.painter(), c.game, bold(13.5), ink_color(), room, 1);
+        let name = clipped(ui.painter(), c.short(), bold(13.5), ink_color(), room, 1);
         ui.painter().galley(pos2(x, spot.bottom() + 8.0), name, ink_color());
         let line = clipped(ui.painter(), c.name, body(12.0), dim_color(), room, 1);
         ui.painter().galley(pos2(x, spot.bottom() + 28.0), line, dim_color());
@@ -147,8 +149,14 @@ impl App {
         }
         let site = format!("Opens {} in your browser", more::web_name(c.site));
         if !status.own.contains_key(c.id) {
+            let Some(id) = c.steam.first() else {
+                if button(ui, icon::OPEN, "Open its site", Kind::Plain).on_hover_text("The game isn't on this PC, and Steam doesn't sell it. If you have it, add it to your library.").clicked() {
+                    acts.push(Act::ClientSite(c.site));
+                }
+                return;
+            };
             if button(ui, icon::SHOP, "Get the game", Kind::Plain).on_hover_text("It isn't on this PC. Opens the game on Steam. If you have it from somewhere else, add it to your library.").clicked() {
-                acts.push(Act::Link(format!("https://store.steampowered.com/app/{}/", c.steam[0])));
+                acts.push(Act::Link(format!("https://store.steampowered.com/app/{id}/")));
             }
             return;
         }
