@@ -146,7 +146,8 @@ impl App {
             ui.add(Spinner::new().size(18.0).color(accent_color()));
             return;
         }
-        let site = format!("Opens {} in your browser", more::web_name(c.site));
+        let warning = c.warning().map(|w| format!(". {w}")).unwrap_or_default();
+        let site = format!("Opens {} in your browser{warning}", more::web_name(c.site));
         let own = status.own.contains_key(c.id);
         let direct = gets_here(c.get, own);
         if status.ready.contains_key(c.id) {
@@ -157,7 +158,7 @@ impl App {
             if button(ui, icon::OPEN, "Get client", Kind::Primary).on_hover_text(&site).clicked() {
                 acts.push(Act::ClientSite(c.site));
             }
-        } else if button(ui, icon::DOWNLOAD, "Get client", Kind::Primary).on_hover_text(format!("Downloads {}", c.name)).clicked() {
+        } else if button(ui, icon::DOWNLOAD, "Get client", Kind::Primary).on_hover_text(format!("Downloads {}{warning}", c.name)).clicked() {
             acts.push(Act::Ask(Dialog::Client(c.id)));
         }
         match c.steam.first().filter(|_| !own) {
@@ -184,6 +185,13 @@ impl App {
                 ui.add(Label::new(format!("GameDock downloads it from {}, scans it with Windows Defender and opens it. Then follow its own steps.", more::web_name(url))).wrap());
                 ui.add_space(4.0);
                 ui.add(Label::new(format!("Fans made {}. It isn't from the makers of {} or of GameDock, and it may stop working if they object to it.", c.name, c.game)).wrap());
+                if let Some(w) = c.warning() {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(icon::WARNING).font(icons(15.0)).color(accent_color()));
+                        ui.add(Label::new(w).wrap());
+                    });
+                }
                 ui.add_space(4.0);
                 ui.add(Label::new("If it asks you to make an account, use a password you don't use anywhere else.").wrap());
                 if self.fans.status.as_ref().is_some_and(|s| !s.1.own.contains_key(c.id)) {

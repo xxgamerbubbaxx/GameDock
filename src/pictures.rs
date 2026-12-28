@@ -121,7 +121,9 @@ fn steam_picture(net: &ureq::Agent, id: &str, file: &str) -> Option<String> {
         "library_hero.jpg" => "library_hero",
         _ => return None,
     };
-    let (form, name) = (assets["asset_url_format"].as_str()?, assets[kind].as_str()?);
+    // Some games only have the tall picture from their store page.
+    let spare = assets["hero_capsule"].as_str().filter(|_| kind == "library_capsule");
+    let (form, name) = (assets["asset_url_format"].as_str()?, assets[kind].as_str().or(spare)?);
     let url = format!("{ASSETS}{}", form.replace("${FILENAME}", name));
     (!url.contains("..")).then_some(url)
 }

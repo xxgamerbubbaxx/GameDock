@@ -45,8 +45,9 @@ const fn client(id: &'static str, game: &'static str, name: &'static str, steam:
     Client { id, game, name, steam, site, get }
 }
 
-/// Left out on purpose: clients whose makers can't be traced, and ones that hand out the game's own files.
-pub const CLIENTS: [Client; 22] = [
+/// Left out on purpose: clients whose makers can't be traced, ones that hand out the game's own files
+/// or need a copied one, and ones that switch off an anti-cheat.
+pub const CLIENTS: [Client; 25] = [
     client("cod1", "Call of Duty", "CoDExtended", &["2620"], "https://github.com/xtnded/codextended-client", Get::Site),
     client("uo", "Call of Duty: United Offensive", "CoDUO+", &["2640"], "https://github.com/coduoplus/coduoplus", Get::Site),
     client("cod2", "Call of Duty 2", "CoD2x", &["2630"], "https://cod2x.me/", Get::Site),
@@ -59,6 +60,7 @@ pub const CLIENTS: [Client; 22] = [
     client("mw3", "Call of Duty: Modern Warfare 3", "Plutonium", &["42680", "42690"], "https://plutonium.pw/", PLUTONIUM),
     client("bo2", "Call of Duty: Black Ops II", "Plutonium", &["202970", "202990", "212910"], "https://plutonium.pw/", PLUTONIUM),
     client("bf4", "Battlefield 4", "Warsaw Revamped", &["1238860"], "https://warsaw.gg/", Get::Site),
+    client("bo2sp", "Call of Duty: Black Ops II", "T6SP-Mod, for the campaign", &["202970", "202990", "212910"], "https://github.com/Rattpak/T6SP-Mod-Release", Get::Site),
     client("ghosts", "Call of Duty: Ghosts", "AlterWare", &["209160", "209170"], "https://alterware.dev/", ALTERWARE),
     client("aw", "Call of Duty: Advanced Warfare", "AlterWare", &["209650", "209660"], "https://alterware.dev/", ALTERWARE),
     client("bo3", "Call of Duty: Black Ops III", "T7x", &["311210"], "https://alterware.dev/", Get::InGame("https://master.bo3.eu/t7x/t7x.exe", "t7x.exe")),
@@ -66,8 +68,10 @@ pub const CLIENTS: [Client; 22] = [
     client("iw", "Call of Duty: Infinite Warfare", "IW7-Mod", &["292730", "292880"], "https://auroramod.dev/", Get::InGame("https://github.com/auroramod/iw7-mod/releases/latest/download/iw7-mod.exe", "iw7-mod.exe")),
     client("mwr", "Call of Duty: Modern Warfare Remastered", "H1-Mod", &["393080", "393100"], "https://auroramod.dev/", Get::InGame("https://github.com/auroramod/h1-mod/releases/latest/download/h1-mod.exe", "h1-mod.exe")),
     client("hmw", "Call of Duty: Modern Warfare Remastered", "HorizonMW", &["393080", "393100"], "https://horizonmw.org/", Get::Site),
+    client("wwii", "Call of Duty: WWII", "S2x", &["476600", "476620"], "https://s2x.dev/", Get::InGame("https://updater.s2x.dev/s2x/s2x.exe", "s2x.exe")),
     client("swbf2", "STAR WARS Battlefront II", "KYBER", &["1237950"], "https://kyber.gg/", Get::Site),
     client("bfv", "Battlefield V", "Tonga", &["1238810"], "https://marne.io/", DISPATCH),
+    client("bo7", "Call of Duty: Black Ops 7", "Kronos", &["3606480"], "https://discord.gg/kronosmod", Get::Site),
     client("xdefiant", "XDefiant", "BattleCat", &[], "https://github.com/BattleCat-Team", Get::Site),
 ];
 
@@ -75,6 +79,18 @@ impl Client {
     /// The game's name without the part that most of them share.
     pub fn short(&self) -> &'static str {
         self.game.strip_prefix("Call of Duty: ").unwrap_or(self.game)
+    }
+
+    /// What people should know about this one before they get it.
+    pub fn warning(&self) -> Option<&'static str> {
+        Some(match self.id {
+            "ghosts" | "aw" => "Its makers closed the launcher's project in September 2026, so problems in it may never be fixed.",
+            "wwii" => "It's an early test version, so expect crashes.",
+            "uo" => "It's still in development, so expect bugs.",
+            "xdefiant" => "It only came out in December 2026, so expect bugs. Its makers' Discord has the download.",
+            "bo7" => "Its makers share it on their Discord. Only use it with a copy you own, and never give your Steam password to someone there. Changing a game that's still online can get your account banned.",
+            _ => return None,
+        })
     }
 }
 
@@ -159,11 +175,12 @@ pub fn look(net: &ureq::Agent, data: &Path, games: &[Game]) -> Status {
 
 type Read = fn(&Value) -> Vec<(&'static str, u64)>;
 /// Asked at the same time. One that doesn't answer only leaves its own numbers out.
-const COUNTS: [(&str, Read); 4] = [
+const COUNTS: [(&str, Read); 5] = [
     ("https://plutonium.pw/api/stats", plutonium),
     ("https://master.iw4x.io/v1/servers/iw4x?protocol=153", iw4x),
     ("https://alterware.dev/assets/stats.json", alterware),
     ("https://master.cod2x.me/api/master-server.json", cod2x),
+    ("https://s2x.dev/servers", s2x),
 ];
 
 fn players(net: &ureq::Agent) -> HashMap<&'static str, u64> {
@@ -171,10 +188,21 @@ fn players(net: &ureq::Agent) -> HashMap<&'static str, u64> {
         let net = net.clone();
         std::thread::spawn(move || {
             let text = net.get(url).config().timeout_global(Some(std::time::Duration::from_secs(12))).build().call().ok()?.body_mut().with_config().limit(12_000_000).read_to_string().ok()?;
-            Some(read(&serde_json::from_str(&text).ok()?))
+            Some(read(&serde_json::from_str(list_in(&text)).ok()?))
         })
     });
     asked.into_iter().filter_map(|t| t.join().ok().flatten()).flatten().collect()
+}
+
+/// S2x keeps its list inside its web page. The others send only the list.
+fn list_in(text: &str) -> &str {
+    let inside = text.split_once("id=\"server-snapshot\">").and_then(|(_, rest)| rest.split_once("</script>"));
+    inside.map_or(text, |(list, _)| list)
+}
+
+fn s2x(j: &Value) -> Vec<(&'static str, u64)> {
+    let Some(list) = j["servers"].as_array() else { return vec![] };
+    vec![("wwii", list.iter().filter_map(|s| s["humans"].as_u64()).map(|n| n.min(64)).sum())]
 }
 
 fn plutonium(j: &Value) -> Vec<(&'static str, u64)> {
@@ -298,7 +326,10 @@ mod tests {
         assert_eq!(alterware(&json!({"iw6": {"players": 4}, "t7": {"players": 17}})), [("ghosts", 4), ("bo3", 17)]);
         let full = json!({"players": [{"name": "a", "ping": "0"}, {"name": "b", "ping": "53"}, {"name": "c", "ping": 20}, {"name": "d", "ping": "999"}, {"name": "e", "ping": "31"}, {"name": "f", "ping": "31"}]});
         assert_eq!(cod2x(&json!({"servers": [full, full, {}, {"players": [{"name": "a", "ping": "40"}]}]})), [("cod2", 4)]);
-        for read in [plutonium, iw4x, alterware, cod2x] {
+        let page = r#"<p>x</p><script type="application/json" id="server-snapshot">{"servers":[{"clients":18,"bots":17,"humans":1},{"clients":0,"humans":0}]}</script><p>"#;
+        assert_eq!(s2x(&serde_json::from_str(list_in(page)).unwrap()), [("wwii", 1)]);
+        assert_eq!(list_in("{}"), "{}");
+        for read in [plutonium, iw4x, alterware, cod2x, s2x] {
             assert!(read(&json!({"error": "down"})).is_empty());
         }
     }
@@ -344,6 +375,6 @@ mod tests {
     fn live_player_counts() {
         let p = players(&crate::catalog::agent());
         println!("{p:?}");
-        assert_eq!(p.len(), 10);
+        assert_eq!(p.len(), 11);
     }
 }
