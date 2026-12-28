@@ -208,12 +208,12 @@ fn cod2x(j: &Value) -> Vec<(&'static str, u64)> {
 
 /// Downloads a client from its makers, has it scanned and puts it in its place.
 /// Returns the program to open and whether the scan was skipped.
-pub fn fetch(net: &ureq::Agent, data: &Path, c: &Client, game: &Game, progress: &Progress) -> Result<(PathBuf, bool), String> {
+pub fn fetch(net: &ureq::Agent, data: &Path, c: &Client, game: Option<&Game>, progress: &Progress) -> Result<(PathBuf, bool), String> {
     let (url, to) = match c.get {
         Get::Keep(url, file) | Get::Setup(url, file, _) => (url, folder(data).join(file)),
-        Get::InGame(url, file) => match game.dir.as_ref().filter(|d| d.is_dir()) {
+        Get::InGame(url, file) => match game.and_then(|g| g.dir.as_ref()).filter(|d| d.is_dir()) {
             Some(dir) => (url, dir.join(file)),
-            None => return Err(format!("I can't find the folder of {}. Rescan your library and try again.", game.name)),
+            None => return Err(format!("I can't find the folder of {}. Rescan your library and try again.", c.game)),
         },
         Get::Site => return Err(format!("{} is only on its own site.", c.name)),
     };

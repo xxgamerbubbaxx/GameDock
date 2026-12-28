@@ -24,7 +24,6 @@ impl App {
                 self.dialog = None;
                 let Some(c) = clients::by_id(id) else { return };
                 let game = self.fans.status.as_ref().and_then(|s| s.1.own.get(id)).and_then(|g| self.game(g)).cloned();
-                let Some(game) = game else { return self.say(ctx, format!("I can't find {} on this PC anymore.", c.game), BAD) };
                 self.busy = Some(format!("Getting {}", c.name));
                 let progress = Progress::new(c.name);
                 self.progress = Some(progress.clone());
@@ -32,7 +31,7 @@ impl App {
                 self.background(ctx, move || {
                     // Some of these are large, so this one may take longer than most.
                     let net = catalog::agent_with(std::time::Duration::from_secs(3600));
-                    Msg::ClientReady(c.id, clients::fetch(&net, &data, c, &game, &progress))
+                    Msg::ClientReady(c.id, clients::fetch(&net, &data, c, game.as_ref(), &progress))
                 });
             }
             Act::PlayClient(id) => {
@@ -148,33 +147,27 @@ impl App {
             return;
         }
         let site = format!("Opens {} in your browser", more::web_name(c.site));
-        if !status.own.contains_key(c.id) {
-            let Some(id) = c.steam.first() else {
-                if button(ui, icon::OPEN, "Open its site", Kind::Plain).on_hover_text("The game isn't on this PC, and Steam doesn't sell it. If you have it, add it to your library.").clicked() {
-                    acts.push(Act::ClientSite(c.site));
-                }
-                return;
-            };
-            if button(ui, icon::SHOP, "Get the game", Kind::Plain).on_hover_text("It isn't on this PC. Opens the game on Steam. If you have it from somewhere else, add it to your library.").clicked() {
-                acts.push(Act::Link(format!("https://store.steampowered.com/app/{id}/")));
-            }
-            return;
-        }
-        if c.get == Way::Site {
-            if button(ui, icon::OPEN, "Set up", Kind::Primary).on_hover_text(site).clicked() {
-                acts.push(Act::ClientSite(c.site));
-            }
-            return;
-        }
+        let own = status.own.contains_key(c.id);
+        let direct = gets_here(c.get, own);
         if status.ready.contains_key(c.id) {
-            if button(ui, icon::PLAY, "Play", Kind::Primary).clicked() {
+            if button(ui, icon::PLAY, if own { "Play" } else { "Open client" }, Kind::Primary).clicked() {
                 acts.push(Act::PlayClient(c.id));
             }
-        } else if button(ui, icon::DOWNLOAD, "Set up", Kind::Primary).clicked() {
+        } else if !direct {
+            if button(ui, icon::OPEN, "Get client", Kind::Primary).on_hover_text(&site).clicked() {
+                acts.push(Act::ClientSite(c.site));
+            }
+        } else if button(ui, icon::DOWNLOAD, "Get client", Kind::Primary).on_hover_text(format!("Downloads {}", c.name)).clicked() {
             acts.push(Act::Ask(Dialog::Client(c.id)));
         }
-        if button(ui, icon::OPEN, "", Kind::Plain).on_hover_text(site).clicked() {
-            acts.push(Act::ClientSite(c.site));
+        match c.steam.first().filter(|_| !own) {
+            Some(id) => {
+                if button(ui, icon::SHOP, "", Kind::Plain).on_hover_text("Get the game on Steam. It isn't on this PC. If you have it from somewhere else, add it to your library.").clicked() {
+                    acts.push(Act::Link(format!("https://store.steampowered.com/app/{id}/")));
+                }
+            }
+            None if direct && button(ui, icon::OPEN, "", Kind::Plain).on_hover_text(site).clicked() => acts.push(Act::ClientSite(c.site)),
+            None => {}
         }
     }
 
@@ -187,19 +180,23 @@ impl App {
             .backdrop_color(Color32::from_black_alpha(170))
             .show(ctx, |ui| {
                 ui.set_width(460.0);
-                ui.label(RichText::new(format!("Set up {}?", c.name)).font(title(21.0)));
+                ui.label(RichText::new(format!("Get {}?", c.name)).font(title(21.0)));
                 ui.add(Label::new(format!("GameDock downloads it from {}, scans it with Windows Defender and opens it. Then follow its own steps.", more::web_name(url))).wrap());
                 ui.add_space(4.0);
                 ui.add(Label::new(format!("Fans made {}. It isn't from the makers of {} or of GameDock, and it may stop working if they object to it.", c.name, c.game)).wrap());
                 ui.add_space(4.0);
                 ui.add(Label::new("If it asks you to make an account, use a password you don't use anywhere else.").wrap());
+                if self.fans.status.as_ref().is_some_and(|s| !s.1.own.contains_key(c.id)) {
+                    ui.add_space(4.0);
+                    ui.add(Label::new(format!("{} isn't on this PC. You need your own copy before you can play.", c.short())).wrap());
+                }
                 if matches!(c.get, Way::InGame(..)) {
                     ui.add_space(4.0);
                     ui.add(Label::new("It goes in the game's own folder, because it only works from there.").wrap());
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if button(ui, icon::DOWNLOAD, "Set it up", Kind::Primary).clicked() {
+                    if button(ui, icon::DOWNLOAD, "Get it", Kind::Primary).clicked() {
                         acts.push(Act::SetUpClient(c.id));
                     }
                     if button(ui, "", "Not now", Kind::Plain).clicked() {
@@ -210,6 +207,15 @@ impl App {
         if shown.should_close() {
             acts.push(Act::Close);
         }
+    }
+}
+
+/// Whether GameDock can get this client itself. Some have to go in the game's folder, so without the game only their site can help.
+fn gets_here(way: Way, own: bool) -> bool {
+    match way {
+        Way::Site => false,
+        Way::InGame(..) => own,
+        Way::Keep(..) | Way::Setup(..) => true,
     }
 }
 
@@ -227,6 +233,16 @@ fn thousands(n: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_client_can_be_had_with_or_without_the_game() {
+        use super::*;
+        for c in &CLIENTS {
+            assert!(gets_here(c.get, false) || c.site.starts_with("https://"));
+            assert_eq!(gets_here(c.get, true), c.get != Way::Site);
+        }
+        assert!(!gets_here(clients::by_id("bo3").unwrap().get, false) && gets_here(clients::by_id("bo2").unwrap().get, false));
+    }
+
     #[test]
     fn numbers_are_easy_to_read() {
         assert_eq!([0, 999, 1212, 46658, 1234567].map(super::thousands), ["0", "999", "1,212", "46,658", "1,234,567"]);
