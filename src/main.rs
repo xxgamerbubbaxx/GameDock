@@ -19,6 +19,7 @@ mod pad;
 mod pictures;
 mod plugins;
 mod progress;
+mod registered;
 mod scanner;
 mod saves;
 mod setup;

@@ -16,16 +16,19 @@ pub fn scan(state: &State) -> Vec<Game> {
     let steam_dirs: Vec<String> = games.iter().filter_map(|g| g.dir.as_deref()).map(dir_key).collect();
 
     let mut others = Vec::new();
-    for find in [xbox, epic, gog, ubisoft, riot, windows_programs, minecraft, roblox] {
+    for find in [xbox, epic, gog, ubisoft, riot, windows_programs, minecraft, roblox, own] {
         others.extend(find());
     }
+    // A game that lists itself replaces the same program added by hand.
+    let listed: Vec<String> = others.iter().filter(|g| g.id.starts_with("own:")).map(|g| g.launch.to_lowercase()).collect();
+    let by_hand = |m: &&ManualGame| !own_twin(&listed, &m.path, m.exe.as_deref());
     // EA, Ubisoft and Rockstar games bought on Steam show up in the other lists too.
     others.retain(|g| {
         let dir = g.dir.as_deref().map(dir_key).unwrap_or_default();
         !steam_dirs.iter().any(|s| dir.starts_with(s.as_str()))
     });
     games.extend(others);
-    games.extend(state.manual.iter().map(|m| Game {
+    games.extend(state.manual.iter().filter(by_hand).map(|m| Game {
         id: m.id(),
         name: m.name.clone(),
         store: if state.shop.values().any(|g| g.program == m.path) { "GameDock store" } else { "Added by you" }.into(),
@@ -405,6 +408,39 @@ fn roblox() -> Vec<Game> {
         .collect()
 }
 
+// ---------------------------------------------------------------- games that list themselves
+
+/// What games wrote about themselves in the registry (see registered.rs).
+pub fn registered() -> Vec<crate::registered::Entry> {
+    let found = subkeys(HKEY_CURRENT_USER, crate::registered::KEY).into_iter();
+    found.filter_map(|(name, key)| crate::registered::entry(&name, |v| value(&key, v))).filter(|e| e.exe.is_file()).collect()
+}
+
+fn own() -> Vec<Game> {
+    registered().into_iter().map(own_game).collect()
+}
+
+fn own_game(e: crate::registered::Entry) -> Game {
+    let art = e.pictures.as_deref().map(list).unwrap_or_default();
+    let find = |names: &[&str]| names.iter().find_map(|n| art.iter().find(|p| p.is_file() && file_name(p).eq_ignore_ascii_case(n)).cloned());
+    Game {
+        id: e.id,
+        name: clean_name(&e.name),
+        store: "Standalone".into(),
+        dir: e.exe.parent().map(Path::to_path_buf),
+        launch: e.exe.display().to_string(),
+        cover: find(&["cover.jpg", "cover.png"]),
+        header: find(&["header.jpg", "header.png"]),
+        hero: find(&["hero.jpg", "hero.png"]),
+        logo: find(&["logo.png"]),
+        ..Default::default()
+    }
+}
+
+fn own_twin(listed: &[String], path: &Path, exe: Option<&Path>) -> bool {
+    [Some(path), exe].into_iter().flatten().any(|p| listed.contains(&p.to_string_lossy().to_lowercase()))
+}
+
 // ---------------------------------------------------------------- helpers
 
 pub fn file_name(p: &Path) -> String {
@@ -459,6 +495,31 @@ mod tests {
         assert_eq!(g.launch, "com.epicgames.launcher://apps/n%3Ai%3AFox?action=launch&silent=true");
         assert!(epic_game(&base.replace("MAIN", "Other")).is_none());
         assert!(epic_game("not json").is_none());
+    }
+
+    #[test]
+    fn a_game_that_lists_itself_shows_with_its_pictures() {
+        let dir = std::env::temp_dir().join(format!("gamedock-own-{}", std::process::id()));
+        let art = dir.join("art");
+        fs::create_dir_all(&art).unwrap();
+        for f in ["Cover.PNG", "header.jpg", "logo.png", "notes.txt"] {
+            fs::write(art.join(f), b"x").unwrap();
+        }
+        let exe = dir.join("My.exe");
+        let g = own_game(crate::registered::Entry { id: "own:my".into(), name: "My  Game™".into(), exe: exe.clone(), pictures: Some(art.clone()), ..Default::default() });
+        assert_eq!((g.id.as_str(), g.name.as_str(), g.store.as_str()), ("own:my", "My Game", "Standalone"));
+        assert_eq!((g.launch.as_str(), g.dir.as_deref()), (exe.to_str().unwrap(), Some(dir.as_path())));
+        assert_eq!(g.cover, Some(art.join("Cover.PNG")));
+        assert_eq!(g.header, Some(art.join("header.jpg")));
+        assert_eq!((g.hero, g.logo), (None, Some(art.join("logo.png"))));
+        let bare = own_game(crate::registered::Entry { id: "own:b".into(), name: "B".into(), exe: exe.clone(), ..Default::default() });
+        assert_eq!((bare.cover, bare.header), (None, None));
+
+        let listed = vec![exe.to_string_lossy().to_lowercase()];
+        assert!(own_twin(&listed, &exe, None), "the program itself");
+        assert!(own_twin(&listed, &dir.join("My.lnk"), Some(&exe)), "a shortcut to it");
+        assert!(!own_twin(&listed, &dir.join("Other.exe"), None));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Prints what is found on this computer: cargo test --release -- --ignored --nocapture

@@ -235,6 +235,8 @@ enum Act {
     Update,
     Quick(String, String),
     Friends(Ask),
+    /// Start my copy of the game a friend hosts, with their code.
+    Join(u64),
     Ask(Dialog),
     Copy(String),
     Surprise,
@@ -358,6 +360,8 @@ pub struct App {
     their_name: String,
     found: Option<Result<Vec<Person>, String>>,
     finding: bool,
+    /// Games here that can be started with a friend's code.
+    joinable: Vec<crate::registered::Entry>,
     /// Runs from the folder the installer uses.
     installed: bool,
     /// What someone picked for the FPS estimate. None until the screen's own size is known.
@@ -485,6 +489,7 @@ impl App {
             their_name: String::new(),
             found: None,
             finding: false,
+            joinable: vec![],
             installed: setup::is_installed(),
             screen: None,
             quality: Quality::High,
@@ -620,6 +625,12 @@ impl App {
         self.games.iter().find(|g| g.id == id)
     }
 
+    /// My own copy of the game a friend hosts, and what to start it with to join them.
+    fn join_with(&self, p: &Person) -> Option<(&Game, &Path, String)> {
+        let (g, e) = join_target(&self.games, &self.joinable, p)?;
+        Some((g, e.exe.as_path(), crate::registered::join_args(&e.join, &p.join)?))
+    }
+
     fn search(&mut self, ctx: &Context, more: bool) {
         let View::Game(id) = &self.view else { return };
         let Some(g) = self.game(id).cloned() else { return };
@@ -751,6 +762,8 @@ impl App {
                 if self.circle.as_ref().is_none_or(|c| c.name != circle.name) {
                     self.my_name = circle.name.clone();
                 }
+                // Only looked up when a friend hosts something.
+                self.joinable = if circle.friends.iter().any(|p| !p.join.is_empty()) { scanner::registered().into_iter().filter(|e| !e.join.is_empty()).collect() } else { vec![] };
                 self.circle = Some(circle);
                 self.trouble = None;
                 if let Some(text) = said.filter(|t| !t.is_empty()) {
@@ -1485,6 +1498,28 @@ impl App {
             Act::Copy(text) => {
                 ctx.copy_text(text);
                 self.say(ctx, "Copied. Send it to a friend.", GOOD);
+            }
+            Act::Join(id) => {
+                let friend = self.circle.as_ref().and_then(|c| c.friends.iter().find(|p| p.id == id)).cloned();
+                let Some(p) = friend else { return };
+                let Some((g, exe, args)) = self.join_with(&p).map(|(g, exe, args)| (g.clone(), exe.to_path_buf(), args)) else {
+                    return self.say(ctx, format!("{} isn't hosting any more.", p.name), BAD);
+                };
+                if friends::is_running(&g) {
+                    return self.say(ctx, format!("{} is already open. Close it, then press Join again.", g.name), BAD);
+                }
+                match open(&exe.display().to_string(), &args, g.dir.as_deref()) {
+                    Ok(()) => {
+                        self.say(ctx, format!("Joining {} in {}", p.name, g.name), GOOD);
+                        self.change(ctx, |s| {
+                            s.played.insert(g.id.clone(), now());
+                        });
+                        if let Some(mine) = self.games.iter_mut().find(|x| x.id == g.id) {
+                            mine.last_played = now();
+                        }
+                    }
+                    Err(e) => self.say(ctx, format!("Couldn't start {}. {e}", g.name), BAD),
+                }
             }
             Act::Friends(ask) => {
                 self.dialog = None;
@@ -3504,7 +3539,7 @@ impl App {
                     (true, "") => "Online".into(),
                     (true, game) => format!("Playing {game}"),
                 };
-                person(ui, p, &about, if p.online { GOOD } else { line_color() }, acts, &[
+                let mut buttons: Vec<(&str, &str, Kind, Act2)> = vec![
                     (icon::DELETE, "", Kind::Plain, |p| Act::Ask(Dialog::Sure {
                         title: format!("Remove {}?", p.name),
                         text: "You won't see each other in GameDock any more. You can add each other again later.",
@@ -3512,7 +3547,12 @@ impl App {
                         ask: ask_for("remove", p, format!("{} is removed.", p.name)),
                     })),
                     (icon::BLOCK, "", Kind::Danger, block),
-                ]);
+                ];
+                // Only when this PC has the same game and that game takes a code.
+                if self.join_with(p).is_some() {
+                    buttons.insert(0, (icon::PLAY, "Join", Kind::Primary, |p| Act::Join(p.id)));
+                }
+                person(ui, p, &about, if p.online { GOOD } else { line_color() }, acts, &buttons);
             }
             if !c.sent.is_empty() {
                 head(ui, "Waiting for an answer".into());
@@ -4134,7 +4174,15 @@ impl eframe::App for App {
     }
 }
 
-const SHARED: &str = "Only friends you've accepted see when GameDock is open and which game you're playing. Your name is also shown to people you send a request to, to anyone who enters your code, and to people who search for it. You can switch being found off in Settings under Privacy. Games you hide in your library are never shown. Nothing is sent while friends is off.";
+const SHARED: &str = "Only friends you've accepted see when GameDock is open and which game you're playing. Your name is also shown to people you send a request to, to anyone who enters your code, and to people who search for it. You can switch being found off in Settings under Privacy. Games you hide in your library are never shown. When a game you host gives GameDock a join code, your friends get it while you play, so they can join you. Nothing is sent while friends is off.";
+
+/// The game in this library that a friend hosts, when it says how to join with a code.
+fn join_target<'a>(games: &'a [Game], joinable: &'a [crate::registered::Entry], p: &Person) -> Option<(&'a Game, &'a crate::registered::Entry)> {
+    if !p.online || !crate::registered::good_code(&p.join) {
+        return None;
+    }
+    joinable.iter().find_map(|e| Some((games.iter().find(|g| g.id == e.id && normalize(&g.name) == normalize(&p.playing))?, e)))
+}
 
 type Act2 = fn(&Person) -> Act;
 
@@ -4251,6 +4299,23 @@ mod tests {
         assert!((0..50).all(|s| surprise(&all, "old", now, s * 100).unwrap() == "never"));
         assert_eq!(surprise(&[&a], "today", now, 1).as_deref(), Some("today"));
         assert_eq!(surprise(&[], "", now, 1), None);
+    }
+
+    #[test]
+    fn join_shows_only_for_a_game_i_have_that_takes_codes() {
+        let entry = |id: &str, join: &str| crate::registered::Entry { id: id.into(), name: "x".into(), exe: r"C:\G\g.exe".into(), join: join.into(), ..Default::default() };
+        let game = |id: &str, name: &str| Game { id: id.into(), name: name.into(), ..Default::default() };
+        let friend = |playing: &str, join: &str| Person { id: 7, name: "Sam".into(), online: true, playing: playing.into(), join: join.into() };
+        let games = [game("own:mygame", "My Game"), game("steam:1", "Other Game")];
+        let joinable = [entry("own:mygame", "-join={code}")];
+        let found = join_target(&games, &joinable, &friend("my game", "424242")).unwrap();
+        assert_eq!((found.0.id.as_str(), crate::registered::join_args(&found.1.join, "424242").as_deref()), ("own:mygame", Some("-join=424242")));
+        assert!(join_target(&games, &joinable, &friend("My Game", "")).is_none(), "not hosting");
+        assert!(join_target(&games, &joinable, &friend("My Game", "42 -x")).is_none(), "an odd code");
+        assert!(join_target(&games, &joinable, &friend("Other Game", "424242")).is_none(), "a game that takes no code");
+        assert!(join_target(&games, &joinable, &friend("Game I Lack", "424242")).is_none());
+        assert!(join_target(&games[1..], &joinable, &friend("My Game", "424242")).is_none(), "not in my library");
+        assert!(join_target(&games, &joinable, &Person { online: false, ..friend("My Game", "424242") }).is_none());
     }
 
     /// Starts a small script and checks it ran with its arguments, inside its own folder.

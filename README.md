@@ -55,7 +55,7 @@ No check catches everything. Only install mods you trust.
 - The sites inside GameDock use Microsoft Edge WebView2, which comes with Windows 11.
 - When you open a game's page, its name may be sent to Nexus Mods to look for mods. Nothing else is shared unless you turn on friends.
 - When you start using Friends, others can find you by your GameDock name, and GameDock tells you so first. They see your name and nothing else. Switch it off in Settings under Privacy, and you can only be added with your code.
-- Friends is off until you turn it on. Then the friends server keeps your chosen name, your code, your friends list and the game you're playing now. Only friends you accept see when you're online and what you play. Your name also shows to people you send a request to, to anyone who enters your code, and to people who search for it unless you switched that off. To limit abuse, a scrambled form of your internet address is kept for about a day when you join. "Turn off friends" deletes your name, code and friends list. The server's code is in the `server` folder. It runs on Cloudflare, with its request log turned off.
+- Friends is off until you turn it on. Then the friends server keeps your chosen name, your code, your friends list and the game you're playing now. Only friends you accept see when you're online and what you play. If a game you host gives GameDock a join code, those friends get it while you play, so they can join you. Your name also shows to people you send a request to, to anyone who enters your code, and to people who search for it unless you switched that off. To limit abuse, a scrambled form of your internet address is kept for about a day when you join. "Turn off friends" deletes your name, code and friends list. The server's code is in the `server` folder. It runs on Cloudflare, with its request log turned off.
 - When you add a game by hand, its name is looked up in Steam's public search to find the right artwork.
 - Opening a game's page also looks up that game's name on Thunderstore and GameBanana, to see whether they have mods for it.
 - Opening a game's news asks Steam for that game's updates. Leaks come from the public feeds of seven news sites, which aren't told which games you have.
@@ -64,6 +64,21 @@ No check catches everything. Only install mods you trust.
 - Plugins can see your library and play time, but can't reach files, the internet or other programs.
 - The Christmas theme comes on by itself in December and leaves after December 26. You can switch it off under Plugins.
 - Settings, backups and the list of installed mods are in `%LOCALAPPDATA%\GameDock`. Remove your mods before deleting that folder.
+
+## For game makers
+
+A game that isn't in any store can put itself in GameDock's library and let friends join each other from the Friends tab. It writes text values under `HKEY_CURRENT_USER\Software\GameDock\Games\<YourGame>` (letters, digits, `-` and `_`). It can do that whether or not GameDock is installed.
+
+| Value | What it is |
+|---|---|
+| `Name` | The game's name, as friends see it. Needed. |
+| `Exe` | Full path of the program to start. Needed. |
+| `Pictures` | A folder with any of `cover.jpg`, `header.jpg`, `hero.jpg` (or `.png`) and `logo.png`. The same shapes Steam uses: 600x900, 920x430, 3840x1240, and a logo with a clear background. |
+| `Join` | What to add when starting the game to join a friend, with `{code}` where the code goes. For example `-join={code}`. |
+| `Code` | The code of the game being hosted right now: 4 to 16 letters and digits. Empty when not hosting. |
+| `Pid` | The process number of the running game that wrote `Code`. |
+
+The game shows under Standalone with the id `own:<yourgame>`, so favorites follow it to other PCs. While someone hosts, GameDock sends `Code` to their accepted friends along with the game's name. A friend who has the same game sees a Join button, which starts their own copy with their own `Join` words and that code. Nothing else from the host reaches the command line, and a code from a game that has closed is ignored.
 
 ## Publish an update
 
