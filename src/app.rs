@@ -34,6 +34,8 @@ use std::sync::{Arc, Mutex};
 
 #[path = "extras.rs"]
 mod extras;
+#[path = "fans.rs"]
+mod fans;
 #[path = "more.rs"]
 mod more;
 #[cfg(feature = "dev")]
@@ -63,6 +65,8 @@ enum View {
     Space,
     /// Games from GameDock's maker.
     Shop,
+    /// Fan-made clients for older shooters.
+    Clients,
     #[cfg(feature = "dev")]
     Stock,
     #[cfg(feature = "dev")]
@@ -148,6 +152,8 @@ enum Dialog {
     Shot { file: PathBuf, game: Option<String> },
     /// Takes a game from GameDock's store off this PC.
     DropItem { id: String, name: String },
+    /// Asks before a fan-made client is downloaded.
+    Client(&'static str),
     /// Shown once after an update.
     WhatsNew,
 }
@@ -206,6 +212,10 @@ enum Msg {
     CopiedShot(Option<ColorImage>),
     Shop(Result<Vec<ShopItem>, String>),
     GotItem(Box<ShopItem>, Result<ManualGame, String>),
+    Clients(crate::clients::Status),
+    /// Where its program is, and whether the antivirus check was skipped.
+    ClientReady(&'static str, Result<(PathBuf, bool), String>),
+    ClientOpened(&'static str, Result<(), String>),
     Finished(Result<String, String>),
 }
 
@@ -235,6 +245,8 @@ enum Act {
     Update,
     Quick(String, String),
     Friends(Ask),
+    /// Start my copy of the game a friend hosts, with their code.
+    Join(u64),
     Ask(Dialog),
     Copy(String),
     Surprise,
@@ -309,6 +321,10 @@ enum Act {
     GetItem(Box<ShopItem>),
     Buy(String, String),
     DropItem(String),
+    LoadClients,
+    SetUpClient(&'static str),
+    PlayClient(&'static str),
+    ClientSite(&'static str),
 }
 
 pub struct App {
@@ -358,6 +374,8 @@ pub struct App {
     their_name: String,
     found: Option<Result<Vec<Person>, String>>,
     finding: bool,
+    /// Games here that can be started with a friend's code.
+    joinable: Vec<crate::registered::Entry>,
     /// Runs from the folder the installer uses.
     installed: bool,
     /// What someone picked for the FPS estimate. None until the screen's own size is known.
@@ -419,6 +437,7 @@ pub struct App {
     snap_from: Pos2,
     studio: Studio,
     more: more::Kept,
+    fans: fans::Fans,
     #[cfg(feature = "dev")]
     stock: stock::Stock,
     typed_code: String,
@@ -485,6 +504,7 @@ impl App {
             their_name: String::new(),
             found: None,
             finding: false,
+            joinable: vec![],
             installed: setup::is_installed(),
             screen: None,
             quality: Quality::High,
@@ -533,6 +553,7 @@ impl App {
             snap_from: Pos2::ZERO,
             studio: Studio::default(),
             more: Default::default(),
+            fans: Default::default(),
             #[cfg(feature = "dev")]
             stock: Default::default(),
             typed_code: String::new(),
@@ -618,6 +639,12 @@ impl App {
 
     fn game(&self, id: &str) -> Option<&Game> {
         self.games.iter().find(|g| g.id == id)
+    }
+
+    /// My own copy of the game a friend hosts, and what to start it with to join them.
+    fn join_with(&self, p: &Person) -> Option<(&Game, &Path, String)> {
+        let (g, e) = join_target(&self.games, &self.joinable, p)?;
+        Some((g, e.exe.as_path(), crate::registered::join_args(&e.join, &p.join)?))
     }
 
     fn search(&mut self, ctx: &Context, more: bool) {
@@ -751,6 +778,8 @@ impl App {
                 if self.circle.as_ref().is_none_or(|c| c.name != circle.name) {
                     self.my_name = circle.name.clone();
                 }
+                // Only looked up when a friend hosts something.
+                self.joinable = if circle.friends.iter().any(|p| !p.join.is_empty()) { scanner::registered().into_iter().filter(|e| !e.join.is_empty()).collect() } else { vec![] };
                 self.circle = Some(circle);
                 self.trouble = None;
                 if let Some(text) = said.filter(|t| !t.is_empty()) {
@@ -1124,6 +1153,10 @@ impl App {
                 Msg::CopiedShot(None) => self.say(ctx, "That picture can't be read.", BAD),
                 Msg::Shop(result) => (self.more.shop, self.more.shop_busy) = (Some((now(), result)), false),
                 Msg::GotItem(item, result) => self.got_item(ctx, *item, result),
+                Msg::Clients(status) => (self.fans.status, self.fans.busy) = (Some((now(), status)), false),
+                Msg::ClientReady(id, result) => self.client_ready(ctx, id, result),
+                Msg::ClientOpened(name, Err(e)) => self.say(ctx, format!("Couldn't start {name}. {e}"), BAD),
+                Msg::ClientOpened(_, Ok(())) => {}
                 Msg::Finished(result) => {
                     self.busy = None;
                     self.newer_at = self.newer_at.min(ctx.input(|i| i.time) + 3.0);
@@ -1285,7 +1318,7 @@ impl App {
     fn act(&mut self, ctx: &Context, act: Act) {
         if let Some(why) = App::feature_of(&act).and_then(|f| self.off(f)) {
             // Pages that load by themselves show the reason on the page.
-            if !matches!(act, Act::LoadFree | Act::LoadNews(_) | Act::LoadShop | Act::FindShots) {
+            if !matches!(act, Act::LoadFree | Act::LoadNews(_) | Act::LoadShop | Act::LoadClients | Act::FindShots) {
                 self.say(ctx, why, BAD);
             }
             return;
@@ -1338,7 +1371,7 @@ impl App {
             Act::Link(url) => {
                 if catalog::host_of(&url).is_some() {
                     let game = if let View::Game(id) = &self.view { Some(id.clone()) } else { None };
-                    self.web_from = if self.view == View::Free { View::Free } else { View::Mods };
+                    self.web_from = if matches!(self.view, View::Free | View::Clients) { self.view.clone() } else { View::Mods };
                     self.web_url = url;
                     self.show(ctx, View::Web(game));
                 }
@@ -1411,6 +1444,7 @@ impl App {
             }
             Act::InGroup(..) | Act::KeepGroup { .. } | Act::DropGroup(_) | Act::Uninstall(_) | Act::FindShots | Act::PickShots | Act::DropShots(_) | Act::CopyShot(_)
             | Act::ShotAsPhoto(_) | Act::ShowFile(_) | Act::LoadShop | Act::GetItem(_) | Act::Buy(..) | Act::DropItem(_) => self.more_act(ctx, act),
+            Act::LoadClients | Act::SetUpClient(_) | Act::PlayClient(_) | Act::ClientSite(_) => self.fans_act(ctx, act),
             Act::Close => {
                 self.pictures.forget("bigshot:");
                 self.dialog = None;
@@ -1485,6 +1519,28 @@ impl App {
             Act::Copy(text) => {
                 ctx.copy_text(text);
                 self.say(ctx, "Copied. Send it to a friend.", GOOD);
+            }
+            Act::Join(id) => {
+                let friend = self.circle.as_ref().and_then(|c| c.friends.iter().find(|p| p.id == id)).cloned();
+                let Some(p) = friend else { return };
+                let Some((g, exe, args)) = self.join_with(&p).map(|(g, exe, args)| (g.clone(), exe.to_path_buf(), args)) else {
+                    return self.say(ctx, format!("{} isn't hosting any more.", p.name), BAD);
+                };
+                if friends::is_running(&g) {
+                    return self.say(ctx, format!("{} is already open. Close it, then press Join again.", g.name), BAD);
+                }
+                match open(&exe.display().to_string(), &args, g.dir.as_deref()) {
+                    Ok(()) => {
+                        self.say(ctx, format!("Joining {} in {}", p.name, g.name), GOOD);
+                        self.change(ctx, |s| {
+                            s.played.insert(g.id.clone(), now());
+                        });
+                        if let Some(mine) = self.games.iter_mut().find(|x| x.id == g.id) {
+                            mine.last_played = now();
+                        }
+                    }
+                    Err(e) => self.say(ctx, format!("Couldn't start {}. {e}", g.name), BAD),
+                }
             }
             Act::Friends(ask) => {
                 self.dialog = None;
@@ -1879,6 +1935,7 @@ impl App {
         }
         row(ui, icon::GAME, "Make a game", self.view == View::Maker, Act::Show(View::Maker));
         row(ui, icon::SHOP, "GameDock store", self.view == View::Shop, Act::Show(View::Shop));
+        row(ui, icon::FRIENDS, "Fan clients", self.view == View::Clients, Act::Show(View::Clients));
         row(ui, icon::GIFT, "Free games", self.view == View::Free, Act::Show(View::Free));
         row(ui, icon::CAMERA, "Screenshots", self.view == View::Shots, Act::Show(View::Shots));
         row(ui, icon::DRIVE, "Free up space", self.view == View::Space, Act::Show(View::Space));
@@ -3315,6 +3372,7 @@ impl App {
             let (label, to) = match &g {
                 Some(g) => (clip_text(&g.name, 26), View::Game(g.id.clone())),
                 None if self.web_from == View::Free => ("Free games".into(), View::Free),
+                None if self.web_from == View::Clients => ("Fan clients".into(), View::Clients),
                 None => ("Mods".into(), View::Mods),
             };
             if button(ui, icon::BACK, &label, Kind::Plain).clicked() {
@@ -3504,7 +3562,7 @@ impl App {
                     (true, "") => "Online".into(),
                     (true, game) => format!("Playing {game}"),
                 };
-                person(ui, p, &about, if p.online { GOOD } else { line_color() }, acts, &[
+                let mut buttons: Vec<(&str, &str, Kind, Act2)> = vec![
                     (icon::DELETE, "", Kind::Plain, |p| Act::Ask(Dialog::Sure {
                         title: format!("Remove {}?", p.name),
                         text: "You won't see each other in GameDock any more. You can add each other again later.",
@@ -3512,7 +3570,12 @@ impl App {
                         ask: ask_for("remove", p, format!("{} is removed.", p.name)),
                     })),
                     (icon::BLOCK, "", Kind::Danger, block),
-                ]);
+                ];
+                // Only when this PC has the same game and that game takes a code.
+                if self.join_with(p).is_some() {
+                    buttons.insert(0, (icon::PLAY, "Join", Kind::Primary, |p| Act::Join(p.id)));
+                }
+                person(ui, p, &about, if p.online { GOOD } else { line_color() }, acts, &buttons);
             }
             if !c.sent.is_empty() {
                 head(ui, "Waiting for an answer".into());
@@ -3761,7 +3824,7 @@ impl App {
             return;
         }
         let shown = match &self.dialog {
-            None | Some(Dialog::Surprise(_) | Dialog::Edit(_) | Dialog::Account | Dialog::Findable | Dialog::Groups { .. } | Dialog::Group { .. } | Dialog::Shot { .. }) => return,
+            None | Some(Dialog::Surprise(_) | Dialog::Edit(_) | Dialog::Account | Dialog::Findable | Dialog::Groups { .. } | Dialog::Group { .. } | Dialog::Shot { .. } | Dialog::Client(_)) => return,
             Some(Dialog::DropItem { id, name }) => modal("drop-item").show(ctx, |ui| {
                 ui.set_width(420.0);
                 ui.label(RichText::new(format!("Take {name} off this PC?")).font(title(21.0)));
@@ -4088,6 +4151,7 @@ impl eframe::App for App {
             View::Shots => self.shots_page(ui, &mut acts),
             View::Space => self.space_page(ui, &mut acts),
             View::Shop => self.shop_page(ui, &mut acts),
+            View::Clients => self.clients_page(ui, &mut acts),
             #[cfg(feature = "dev")]
             View::Stock => self.stock.show(ui, &self.net, &self.data, &mut acts),
             #[cfg(feature = "dev")]
@@ -4119,6 +4183,7 @@ impl eframe::App for App {
         self.groups_dialog(&ctx, &mut acts);
         self.group_dialog(&ctx, &mut acts);
         self.shot_dialog(&ctx, &mut acts);
+        self.client_dialog(&ctx, &mut acts);
         self.toast(&ctx);
         self.place_web(&ctx, frame);
         self.pad_acts(&mut acts);
@@ -4134,7 +4199,15 @@ impl eframe::App for App {
     }
 }
 
-const SHARED: &str = "Only friends you've accepted see when GameDock is open and which game you're playing. Your name is also shown to people you send a request to, to anyone who enters your code, and to people who search for it. You can switch being found off in Settings under Privacy. Games you hide in your library are never shown. Nothing is sent while friends is off.";
+const SHARED: &str = "Only friends you've accepted see when GameDock is open and which game you're playing. Your name is also shown to people you send a request to, to anyone who enters your code, and to people who search for it. You can switch being found off in Settings under Privacy. Games you hide in your library are never shown. When a game you host gives GameDock a join code, your friends get it while you play, so they can join you. Nothing is sent while friends is off.";
+
+/// The game in this library that a friend hosts, when it says how to join with a code.
+fn join_target<'a>(games: &'a [Game], joinable: &'a [crate::registered::Entry], p: &Person) -> Option<(&'a Game, &'a crate::registered::Entry)> {
+    if !p.online || !crate::registered::good_code(&p.join) {
+        return None;
+    }
+    joinable.iter().find_map(|e| Some((games.iter().find(|g| g.id == e.id && normalize(&g.name) == normalize(&p.playing))?, e)))
+}
 
 type Act2 = fn(&Person) -> Act;
 
@@ -4253,6 +4326,23 @@ mod tests {
         assert_eq!(surprise(&[], "", now, 1), None);
     }
 
+    #[test]
+    fn join_shows_only_for_a_game_i_have_that_takes_codes() {
+        let entry = |id: &str, join: &str| crate::registered::Entry { id: id.into(), name: "x".into(), exe: r"C:\G\g.exe".into(), join: join.into(), ..Default::default() };
+        let game = |id: &str, name: &str| Game { id: id.into(), name: name.into(), ..Default::default() };
+        let friend = |playing: &str, join: &str| Person { id: 7, name: "Sam".into(), online: true, playing: playing.into(), join: join.into() };
+        let games = [game("own:mygame", "My Game"), game("steam:1", "Other Game")];
+        let joinable = [entry("own:mygame", "-join={code}")];
+        let found = join_target(&games, &joinable, &friend("my game", "424242")).unwrap();
+        assert_eq!((found.0.id.as_str(), crate::registered::join_args(&found.1.join, "424242").as_deref()), ("own:mygame", Some("-join=424242")));
+        assert!(join_target(&games, &joinable, &friend("My Game", "")).is_none(), "not hosting");
+        assert!(join_target(&games, &joinable, &friend("My Game", "42 -x")).is_none(), "an odd code");
+        assert!(join_target(&games, &joinable, &friend("Other Game", "424242")).is_none(), "a game that takes no code");
+        assert!(join_target(&games, &joinable, &friend("Game I Lack", "424242")).is_none());
+        assert!(join_target(&games[1..], &joinable, &friend("My Game", "424242")).is_none(), "not in my library");
+        assert!(join_target(&games, &joinable, &Person { online: false, ..friend("My Game", "424242") }).is_none());
+    }
+
     /// Starts a small script and checks it ran with its arguments, inside its own folder.
     #[test]
     fn programs_start_in_their_folder() {
@@ -4337,6 +4427,7 @@ mod shots {
                         }
                         Some(Dialog::WhatsNew | Dialog::Groups { .. } | Dialog::Shot { .. }) => {}
                         Some(Dialog::DropItem { id, .. }) => self.act(ctx, Act::DropItem(id)),
+                        Some(Dialog::Client(id)) => self.act(ctx, Act::SetUpClient(id)),
                         Some(Dialog::Group { old, name, games, .. }) => {
                             self.act(ctx, Act::KeepGroup { old, name, games, stay: false });
                         }
@@ -4388,6 +4479,8 @@ mod shots {
                     "screens" => self.act(ctx, Act::Show(View::Shots)),
                     "space" => self.act(ctx, Act::Show(View::Space)),
                     "shop" => self.act(ctx, Act::Show(View::Shop)),
+                    "clients" => self.act(ctx, Act::Show(View::Clients)),
+                    "client" => self.dialog = Some(Dialog::Client(crate::clients::by_id(&arg).unwrap().id)),
                     #[cfg(feature = "dev")]
                     "stock" => self.act(ctx, Act::Show(View::Stock)),
                     #[cfg(feature = "dev")]

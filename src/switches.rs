@@ -24,7 +24,7 @@ const fn feature(id: &'static str, name: &'static str, about: &'static str) -> F
 }
 
 /// Removing mods and updating GameDock are left out on purpose: people must always be able to do those.
-pub const FEATURES: [Feature; 13] = [
+pub const FEATURES: [Feature; 14] = [
     feature("mods", "Installing mods", "Nobody can install or update mods. Removing them and switching them off still works."),
     feature("sites", "Mod sites", "The mod sites inside GameDock don't open."),
     feature("alerts", "Mod update alerts", "GameDock stops looking for newer versions of mods."),
@@ -34,6 +34,7 @@ pub const FEATURES: [Feature; 13] = [
     feature("free", "Free games", "The Free games page doesn't load."),
     feature("maker", "Make a game", "Nobody can open the game maker. Games people made are kept."),
     feature("shop", "GameDock store", "The store doesn't load and nothing can be downloaded from it. Games people already have keep working."),
+    feature("clients", "Fan clients", "The Fan clients page doesn't load and nobody can set one up. Clients people already have keep working on their own."),
     feature("shots", "Screenshots", "The Screenshots page is empty. The pictures themselves aren't touched."),
     feature("friends", "Friends", "Nobody can add friends or change anything on the Friends page."),
     feature("plugins", "Plugins", "Plugins stop running. Themes too."),

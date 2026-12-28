@@ -160,7 +160,7 @@ pub fn install(data: &Path, item: &Item, progress: &Progress) -> Result<PathBuf,
 }
 
 /// Writes a download to a file without holding it in memory. Returns its fingerprint.
-fn save(from: &mut impl Read, to: &Path, total: u64, progress: &Progress) -> std::io::Result<String> {
+pub fn save(from: &mut impl Read, to: &Path, total: u64, progress: &Progress) -> std::io::Result<String> {
     let (mut out, mut hash, mut got, mut part) = (File::create(to)?, Sha256::new(), 0, vec![0; 256 * 1024]);
     progress.set(0, total);
     loop {

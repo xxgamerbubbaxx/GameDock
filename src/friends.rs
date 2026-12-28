@@ -22,6 +22,8 @@ pub struct Person {
     pub name: String,
     pub online: bool,
     pub playing: String,
+    /// The code of the game they host, when that game takes one.
+    pub join: String,
 }
 
 /// Everything the Friends tab shows.
@@ -99,7 +101,7 @@ pub fn start(key: Option<String>, report: impl Fn(Report) + Send + 'static) -> S
     std::thread::spawn(move || {
         let mut me = Client::new(key);
         let mut games: Vec<Playable> = vec![];
-        let mut told = String::new();
+        let mut told = (String::new(), String::new());
         let mut hidden = true; // until the server says otherwise, don't mention any game
         let mut last: Option<Instant> = None;
         loop {
@@ -141,13 +143,13 @@ pub fn start(key: Option<String>, report: impl Fn(Report) + Send + 'static) -> S
                 }),
                 Some(Ask::Do { path, body, said }) => me.circle(path, &body, Some(said)),
                 other => {
-                    let playing = if hidden { String::new() } else { playing_now(&games).unwrap_or_default() };
+                    let playing = if hidden { Default::default() } else { playing_and_code(&games) };
                     asked = false;
                     if other.is_none() && playing == told && last.is_some_and(|t| t.elapsed() < CHECK_IN) {
                         continue;
                     }
                     last = Some(Instant::now());
-                    let r = me.circle("sync", &json!({ "playing": playing }), None);
+                    let r = me.circle("sync", &json!({ "playing": playing.0, "join": playing.1 }), None);
                     told = playing;
                     r
                 }
@@ -277,6 +279,20 @@ pub fn playables(games: &[Game], hidden: &[String]) -> Vec<Playable> {
 }
 
 pub fn playing_now(games: &[Playable]) -> Option<String> {
+    running(games).map(|g| g.name.clone())
+}
+
+/// The game being played and, when that game hosts for friends and says so, its join code.
+fn playing_and_code(games: &[Playable]) -> (String, String) {
+    let Some(g) = running(games) else { return Default::default() };
+    let code = crate::scanner::registered().into_iter().find(|e| g.id == e.id && !e.code.is_empty() && e.pid != 0);
+    // The code only counts while the game that wrote it is still running. That program is the
+    // listed one, or one in its folder that it started.
+    let code = code.filter(|e| program(e.pid).is_some_and(|p| wrote(&e.exe, &p)));
+    (g.name.clone(), code.map(|e| e.code).unwrap_or_default())
+}
+
+fn running(games: &[Playable]) -> Option<&Playable> {
     // Steam keeps the running game's number in the registry.
     let steam = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
         .open_subkey(r"Software\Valve\Steam")
@@ -285,13 +301,35 @@ pub fn playing_now(games: &[Playable]) -> Option<String> {
     if steam != 0 {
         let id = steam.to_string();
         // A game that isn't on the list may be a hidden one, so say nothing about it.
-        return games.iter().find(|g| g.steam_id.as_ref() == Some(&id)).map(|g| g.name.clone());
+        return games.iter().find(|g| g.steam_id.as_ref() == Some(&id));
     }
     if games.iter().all(|g| g.exe.is_none() && g.dir.is_none()) {
         return None;
     }
     let running = programs();
     pick(games, &running)
+}
+
+fn wrote(exe: &Path, program: &str) -> bool {
+    let low = |p: &Path| p.to_string_lossy().to_lowercase();
+    low(exe) == program || exe.parent().is_some_and(|d| program.starts_with(&(low(d) + "\\")))
+}
+
+/// The path of one running program.
+fn program(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut path = [0u16; 1024];
+        let mut len = path.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(process);
+        ok.then(|| String::from_utf16_lossy(&path[..len as usize]).to_lowercase())
+    }
 }
 
 pub fn is_running(g: &Game) -> bool {
@@ -320,10 +358,10 @@ pub fn clock(games: std::sync::Arc<std::sync::Mutex<Vec<Playable>>>, report: imp
     });
 }
 
-fn pick(games: &[Playable], running: &[String]) -> Option<String> {
+fn pick<'a>(games: &'a [Playable], running: &[String]) -> Option<&'a Playable> {
     let exact = games.iter().find(|g| g.exe.as_ref().is_some_and(|e| running.contains(e)));
     let inside = || games.iter().find(|g| g.dir.as_ref().is_some_and(|d| running.iter().any(|r| r.starts_with(d.as_str()))));
-    exact.or_else(inside).map(|g| g.name.clone())
+    exact.or_else(inside)
 }
 
 /// Paths of the programs running now, the same list Task Manager shows.
@@ -375,7 +413,7 @@ mod tests {
             Game { exe: Some(r"E:\G\Real\bin\Real.exe".into()), ..game("manual:y", "Shortcut", r"E:\G\Real", r"C:\Users\Me\Desktop\Real.lnk") },
         ];
         let list = playables(&games, &["epic:2".into()]);
-        let on = |p: &str| pick(&list, &[p.to_lowercase()]);
+        let on = |p: &str| pick(&list, &[p.to_lowercase()]).map(|g| g.name.clone());
         assert_eq!(on(r"D:\Epic\Games\One\Bin\Game.exe").as_deref(), Some("Epic Game"));
         assert_eq!(on(r"C:\Users\Me\Desktop\Mine.exe").as_deref(), Some("Mine"));
         assert_eq!(on(r"C:\Users\Me\Desktop\Other.exe"), None);
@@ -389,6 +427,17 @@ mod tests {
     fn this_test_shows_up_as_running() {
         let me = std::env::current_exe().unwrap().to_string_lossy().to_lowercase();
         assert!(programs().contains(&me));
+        assert_eq!(program(std::process::id()), Some(me));
+        assert_eq!(program(0), None);
+    }
+
+    #[test]
+    fn a_code_counts_only_from_the_game_itself() {
+        let exe = Path::new(r"D:\Games\My\My.exe");
+        assert!(wrote(exe, r"d:\games\my\my.exe"));
+        assert!(wrote(exe, r"d:\games\my\bin\my-win64.exe"), "started by its launcher");
+        assert!(!wrote(exe, r"d:\games\my other\my.exe"));
+        assert!(!wrote(exe, r"c:\windows\notepad.exe"));
     }
 
     #[test]

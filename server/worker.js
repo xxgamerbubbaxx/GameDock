@@ -4,6 +4,9 @@
 // right now. There are no emails or passwords: each copy of GameDock holds a random key, and
 // only a fingerprint of that key is stored here.
 //
+// A game that hosts for friends can hand GameDock a short join code. It is kept only while that
+// person is playing, and only their accepted friends get it.
+//
 // People who want the same friends and settings on every PC can make an account. That adds a few
 // settings and nothing about who they are. Another PC joins with a code that works once.
 //
@@ -46,6 +49,8 @@ const TABLES = [
   `CREATE INDEX IF NOT EXISTS pcs_account ON pcs (account)`,
   // Only people in here can be found by name.
   `CREATE TABLE IF NOT EXISTS findable (person INTEGER PRIMARY KEY)`,
+  // The game someone hosts right now. Gone as soon as they stop.
+  `CREATE TABLE IF NOT EXISTS hosting (who INTEGER PRIMARY KEY, code TEXT NOT NULL)`,
 ];
 let ready = false;
 
@@ -248,6 +253,7 @@ const gone = (db, id) => [
   db.prepare("DELETE FROM blocks WHERE who = ?1 OR whom = ?1").bind(id),
   db.prepare("DELETE FROM findable WHERE person = ?1").bind(id),
   db.prepare("UPDATE accounts SET person = NULL WHERE person = ?1").bind(id),
+  db.prepare("DELETE FROM hosting WHERE who = ?1").bind(id),
   db.prepare("DELETE FROM people WHERE id = ?1").bind(id),
 ];
 
@@ -310,8 +316,9 @@ async function view(db, me) {
   const [links, blocked, find] = await db.batch([
     db
       .prepare(
-        `SELECT p.id, p.name, p.playing, p.hidden, p.seen, l.ok, l.asker FROM links l
+        `SELECT p.id, p.name, p.playing, p.hidden, p.seen, l.ok, l.asker, h.code AS room FROM links l
          JOIN people p ON p.id = CASE WHEN l.a = ?1 THEN l.b ELSE l.a END
+         LEFT JOIN hosting h ON h.who = p.id
          WHERE (l.a = ?1 OR l.b = ?1) AND NOT EXISTS (SELECT 1 FROM blocks WHERE who = ?1 AND whom = p.id)`,
       )
       .bind(me.id),
@@ -323,7 +330,8 @@ async function view(db, me) {
     const who = { id: p.id, name: p.name };
     if (p.ok) {
       const online = !p.hidden && now() - p.seen < ONLINE_FOR;
-      out.friends.push({ ...who, online, playing: online ? p.playing : "" });
+      const playing = online ? p.playing : "";
+      out.friends.push({ ...who, online, playing, join: playing && p.room ? p.room : "" });
     } else {
       (p.asker === me.id ? out.sent : out.requests).push(who);
     }
@@ -340,7 +348,14 @@ const actions = {
   /** The app checking in. Also records what is being played. */
   async sync(db, me, body) {
     const playing = me.hidden ? "" : clean(body.playing, 80);
-    await db.prepare("UPDATE people SET seen = ?1, playing = ?2 WHERE id = ?3").bind(now(), playing, me.id).run();
+    // Letters and digits only: friends' copies of GameDock put it on a command line.
+    const join = playing && typeof body.join === "string" && /^[0-9A-Za-z]{4,16}$/.test(body.join) ? body.join : "";
+    await db.batch([
+      db.prepare("UPDATE people SET seen = ?1, playing = ?2 WHERE id = ?3").bind(now(), playing, me.id),
+      join
+        ? db.prepare("INSERT INTO hosting VALUES (?1, ?2) ON CONFLICT (who) DO UPDATE SET code = excluded.code").bind(me.id, join)
+        : db.prepare("DELETE FROM hosting WHERE who = ?1").bind(me.id),
+    ]);
   },
 
   /** With a friend code, or with the number of someone who was found by name. */
@@ -448,7 +463,10 @@ const actions = {
 
   async hide(db, me, body) {
     me.hidden = body.on === true ? 1 : 0;
-    await db.prepare("UPDATE people SET hidden = ?1, playing = '' WHERE id = ?2").bind(me.hidden, me.id).run();
+    await db.batch([
+      db.prepare("UPDATE people SET hidden = ?1, playing = '' WHERE id = ?2").bind(me.hidden, me.id),
+      db.prepare("DELETE FROM hosting WHERE who = ?1").bind(me.id),
+    ]);
   },
 
   async newcode(db, me) {

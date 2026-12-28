@@ -2,6 +2,20 @@
 
 GameDock shows these under Settings, and once after each update. Newest first.
 
+## 0.10.2
+- Three more fan clients: S2x for Call of Duty: WWII, Kronos for Black Ops 7, and T6SP-Mod for the Black Ops II campaign.
+- GameDock now tells you when a client is still being tested, or isn't looked after anymore.
+
+## 0.10.1
+- Every fan client has a Get client button. If you don't have the game yet, the cart button beside it takes you to its Steam page.
+- More fan clients: Call of Duty and United Offensive, Modern Warfare 2 Campaign Remastered, Battlefield 1, 4 and V, Infinite Warfare, H1-Mod for Modern Warfare Remastered, and XDefiant.
+
+## 0.10.0
+- Fan clients: play older Call of Duty, Battlefield and Star Wars Battlefront games on servers that fans keep going. Press Fan clients on the left.
+- See how many people are playing right now, for the clients that share it.
+- Set up Plutonium, IW4x, AlterWare, T7x or Venice Unleashed from GameDock. It comes from their own sites and is scanned first. For the others, GameDock opens their site.
+- You need your own copy of each game. GameDock doesn't download the games.
+
 ## 0.9.0
 - Make your own games inside GameDock: draw levels with coins, enemies, keys and springs, and play them right away. Press Make a game on the left.
 - Send a game to a friend as a code. They paste it in GameDock and play it.
