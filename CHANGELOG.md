@@ -2,6 +2,12 @@
 
 GameDock shows these under Settings, and once after each update. Newest first.
 
+## 0.11.0
+- Look after your fan clients in one place: install, update, play and remove them from GameDock.
+- GameDock tells you when a client it installed has a newer version. Update them all with one press.
+- CoD2x, CoDUO+, KYBER and T6SP-Mod now install from GameDock too.
+- When a client replaces one of your game's files, GameDock keeps the original and puts it back when you remove the client.
+
 ## 0.10.2
 - Three more fan clients: S2x for Call of Duty: WWII, Kronos for Black Ops 7, and T6SP-Mod for the Black Ops II campaign.
 - GameDock now tells you when a client is still being tested, or isn't looked after anymore.
