@@ -2,6 +2,12 @@
 
 GameDock shows these under Settings, and once after each update. Newest first.
 
+## 0.10.0
+- Fan clients: play older Call of Duty, Battlefield and Star Wars Battlefront games on servers that fans keep going. Press Fan clients on the left.
+- See how many people are playing right now, for the clients that share it.
+- Set up Plutonium, IW4x, AlterWare, T7x or Venice Unleashed from GameDock. It comes from their own sites and is scanned first. For the others, GameDock opens their site.
+- You need your own copy of each game. GameDock doesn't download the games.
+
 ## 0.9.0
 - Make your own games inside GameDock: draw levels with coins, enemies, keys and springs, and play them right away. Press Make a game on the left.
 - Send a game to a friend as a code. They paste it in GameDock and play it.
