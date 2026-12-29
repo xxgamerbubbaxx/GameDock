@@ -1,6 +1,10 @@
 # Patch notes
 
-GameDock shows these under Settings, and once after each update. Newest first.
+OneLobby shows these under Settings, and once after each update. Newest first.
+
+## 0.12.0
+- GameDock is now called OneLobby. It's the same app, with your games, mods, friends and settings right where you left them.
+- Your desktop and Start menu shortcuts get the new name by themselves. If you pinned it to the taskbar, the pin still works.
 
 ## 0.11.1
 - GameDock finds fan clients that were on your PC before GameDock was, and shows them with a Play button.
