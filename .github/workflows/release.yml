@@ -1,5 +1,5 @@
-# Publishes a new GameDock whenever the version number in Cargo.toml goes up.
-# People who already have GameDock are offered it in the app straight away. It becomes the main
+# Publishes a new OneLobby whenever the version number in Cargo.toml goes up.
+# People who already have OneLobby are offered it in the app straight away. It becomes the main
 # download on GitHub a day later (see promote.yml).
 name: Release
 
@@ -38,7 +38,7 @@ jobs:
             echo "new=yes" >> "$GITHUB_OUTPUT"
           fi
 
-      # Keeps the finished libraries for the next release, because they rarely change. Only GameDock's
+      # Keeps the finished libraries for the next release, because they rarely change. Only OneLobby's
       # own code is then built again. If this doesn't work, everything is built like before.
       - name: Reuse libraries from last time
         if: steps.version.outputs.new == 'yes'
@@ -71,6 +71,8 @@ jobs:
           # Updates replace GameDock.exe alone, so it must never need another file beside it.
           if grep -qai 'webview2loader\.dll' out/GameDock.exe; then echo "::error::GameDock.exe needs WebView2Loader.dll"; exit 1; fi
           # The installer is the same program under another name (see src/setup.rs).
+          # It has two names: links to the one from before 0.12.0 have to keep working.
+          cp out/GameDock.exe OneLobby-Setup.exe
           cp out/GameDock.exe GameDock-Setup.exe
           cp README.md out/
           (cd out && 7z a -tzip ../GameDock-windows.zip GameDock.exe README.md)
@@ -80,4 +82,4 @@ jobs:
           main=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name || true)
           early=--prerelease
           if [ -z "$main" ] || [ "$(printf '%s\n' v0.3.0 "$main" | sort -V | head -n 1)" != v0.3.0 ]; then early=--latest; fi
-          gh release create "$TAG" GameDock-Setup.exe GameDock-windows.zip "$early" --target "$GITHUB_SHA" --title "GameDock ${TAG#v}" --notes-file notes.md
+          gh release create "$TAG" OneLobby-Setup.exe GameDock-Setup.exe GameDock-windows.zip "$early" --target "$GITHUB_SHA" --title "OneLobby ${TAG#v}" --notes-file notes.md
