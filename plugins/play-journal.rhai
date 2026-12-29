@@ -21,7 +21,7 @@ fn ago(when) {
 fn page() {
     let list = load("list");
     if list == () || list.is_empty() {
-        return [title("Play journal"), text("Nothing written down yet. Play something while GameDock is open, and it shows up here when you stop.")];
+        return [title("Play journal"), text("Nothing written down yet. Play something while OneLobby is open, and it shows up here when you stop.")];
     }
     let out = [title("Play journal")];
     for s in list {

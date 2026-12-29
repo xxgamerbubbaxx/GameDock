@@ -17,7 +17,7 @@ fn page() {
     let out = [
         title("This week"),
         meter(`Goal: ${goal()} hours`, hours(done), done * 100 / (goal() * 60)),
-        text(if done >= goal() * 60 { "You've reached your hours for this week." } else { `${hours(goal() * 60 - done)} left. Time counts when you close a game while GameDock is open.` }),
+        text(if done >= goal() * 60 { "You've reached your hours for this week." } else { `${hours(goal() * 60 - done)} left. Time counts when you close a game while OneLobby is open.` }),
         title("Change the goal"),
     ];
     for h in [3, 5, 10, 15, 20, 30] {
