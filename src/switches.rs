@@ -1,4 +1,4 @@
-//! Lets GameDock's maker switch a broken feature off for everyone until it is fixed.
+//! Lets OneLobby's maker switch a broken feature off for everyone until it is fixed.
 //!
 //! The list is a small file on GitHub, on a branch of its own. A switch only counts for versions up
 //! to the one that had the bug, so a newer version has the feature back by itself. When the list
@@ -14,7 +14,7 @@ pub const LIST: &str = "https://raw.githubusercontent.com/xxgamerbubbaxx/GameDoc
 pub struct Feature {
     pub id: &'static str,
     pub name: &'static str,
-    /// What switching it off does. Only GameDock Dev shows this.
+    /// What switching it off does. Only OneLobby Dev shows this.
     #[cfg_attr(not(feature = "dev"), allow(dead_code))]
     pub about: &'static str,
 }
@@ -23,22 +23,22 @@ const fn feature(id: &'static str, name: &'static str, about: &'static str) -> F
     Feature { id, name, about }
 }
 
-/// Removing mods and updating GameDock are left out on purpose: people must always be able to do those.
+/// Removing mods and updating OneLobby are left out on purpose: people must always be able to do those.
 pub const FEATURES: [Feature; 14] = [
     feature("mods", "Installing mods", "Nobody can install or update mods. Removing them and switching them off still works."),
-    feature("sites", "Mod sites", "The mod sites inside GameDock don't open."),
-    feature("alerts", "Mod update alerts", "GameDock stops looking for newer versions of mods."),
+    feature("sites", "Mod sites", "The mod sites inside OneLobby don't open."),
+    feature("alerts", "Mod update alerts", "OneLobby stops looking for newer versions of mods."),
     feature("saves", "Save backups", "No backing up or restoring. Backups people already have are kept."),
     feature("presets", "Graphics presets", "Presets can't be applied. Going back to your own settings still works."),
     feature("news", "News and leaks", "The news doesn't load."),
     feature("free", "Free games", "The Free games page doesn't load."),
     feature("maker", "Make a game", "Nobody can open the game maker. Games people made are kept."),
-    feature("shop", "GameDock store", "The store doesn't load and nothing can be downloaded from it. Games people already have keep working."),
+    feature("shop", "OneLobby store", "The store doesn't load and nothing can be downloaded from it. Games people already have keep working."),
     feature("clients", "Fan clients", "The Fan clients page doesn't load and nobody can set one up. Clients people already have keep working on their own."),
     feature("shots", "Screenshots", "The Screenshots page is empty. The pictures themselves aren't touched."),
     feature("friends", "Friends", "Nobody can add friends or change anything on the Friends page."),
     feature("plugins", "Plugins", "Plugins stop running. Themes too."),
-    feature("account", "GameDock account", "Nobody can make an account or add a PC. PCs that are already connected keep working."),
+    feature("account", "OneLobby account", "Nobody can make an account or add a PC. PCs that are already connected keep working."),
 ];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -68,7 +68,7 @@ impl Switches {
             return None;
         }
         let note: String = o.note.chars().filter(|c| !c.is_control()).take(200).collect();
-        let text = format!("{} is switched off for now because of a bug. It comes back when it's fixed, or in a newer version of GameDock.", f.name);
+        let text = format!("{} is switched off for now because of a bug. It comes back when it's fixed, or in a newer version of OneLobby.", f.name);
         Some(if note.trim().is_empty() { text } else { format!("{text} {}", note.trim()) })
     }
 
@@ -95,7 +95,7 @@ mod tests {
     #[test]
     fn a_switch_stops_counting_once_the_fix_is_out() {
         let s = Switches::parse(r#"{"off":{"mods":{"up_to":"0.7.0","note":"Fix tomorrow.\u0007"},"made-up":{"up_to":"9.0.0"},"news":{"up_to":"oops"}}}"#).unwrap();
-        assert!(s.off("mods", "0.7.0").unwrap().ends_with("GameDock. Fix tomorrow."));
+        assert!(s.off("mods", "0.7.0").unwrap().ends_with("OneLobby. Fix tomorrow."));
         assert!(s.off("mods", "0.6.9").is_some());
         for (id, version) in [("mods", "0.7.1"), ("mods", "0.10.0"), ("made-up", "0.7.0"), ("news", "0.7.0"), ("friends", "0.7.0")] {
             assert_eq!(s.off(id, version), None, "{id} {version}");

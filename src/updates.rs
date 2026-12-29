@@ -10,7 +10,7 @@ use std::collections::HashMap;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Newer {
     pub version: String,
-    /// GameDock can fetch it itself. Otherwise the page opens.
+    /// OneLobby can fetch it itself. Otherwise the page opens.
     pub one_click: bool,
     pub url: String,
 }

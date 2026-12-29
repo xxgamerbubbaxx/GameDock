@@ -17,7 +17,7 @@ pub struct Fans {
     stale: bool,
     /// When newer versions were last looked for.
     checked: u64,
-    /// Clients that were on this PC already. None until GameDock has looked.
+    /// Clients that were on this PC already. None until OneLobby has looked.
     found: Option<Places>,
     hunting: bool,
     /// Someone pressed the button, so they get an answer.
@@ -25,7 +25,7 @@ pub struct Fans {
     waiting: Option<Wait>,
 }
 
-/// A download from a makers' page that GameDock is waiting for.
+/// A download from a makers' page that OneLobby is waiting for.
 struct Wait {
     id: &'static str,
     since: std::time::SystemTime,
@@ -133,7 +133,7 @@ impl App {
                 if let Some(c) = clients::by_id(id) {
                     self.fans.wait_for(c.id, ctx.input(|i| i.time));
                     self.act(ctx, Act::ClientSite(c.site));
-                    self.say(ctx, format!("Download {} there. GameDock notices when it's in your Downloads folder.", c.name), GOOD);
+                    self.say(ctx, format!("Download {} there. OneLobby notices when it's in your Downloads folder.", c.name), GOOD);
                 }
             }
             Act::TakeClient(id, file) if self.busy.is_none() => {
@@ -323,7 +323,7 @@ impl App {
                 if self.fans.hunting {
                     ui.add(Spinner::new().size(18.0).color(accent_color()));
                     ui.label(RichText::new("Looking for clients that are already on this PC").color(dim_color()));
-                } else if button(ui, icon::SEARCH, "Find clients on this PC", Kind::Plain).on_hover_text("Finds clients you had before GameDock. It only looks at file names, and nothing leaves this PC.").clicked() {
+                } else if button(ui, icon::SEARCH, "Find clients on this PC", Kind::Plain).on_hover_text("Finds clients you had before OneLobby. It only looks at file names, and nothing leaves this PC.").clicked() {
                     self.fans.asked = true;
                     acts.push(Act::Hunt);
                 }
@@ -455,11 +455,11 @@ impl App {
                 ui.set_width(460.0);
                 ui.label(RichText::new(format!("Get {}?", c.name)).font(title(21.0)));
                 ui.add(Label::new(match url {
-                    Some(url) => format!("GameDock downloads it from {}, scans it with Windows Defender and {}", more::web_name(url), if matches!(c.get, Way::Files(..)) { "installs it." } else { "opens it. Then follow its own steps." }),
-                    None => format!("You download this one from its makers' page at {}. GameDock waits for it in your Downloads folder, scans it with Windows Defender and asks before it does anything.", more::web_name(c.site)),
+                    Some(url) => format!("OneLobby downloads it from {}, scans it with Windows Defender and {}", more::web_name(url), if matches!(c.get, Way::Files(..)) { "installs it." } else { "opens it. Then follow its own steps." }),
+                    None => format!("You download this one from its makers' page at {}. OneLobby waits for it in your Downloads folder, scans it with Windows Defender and asks before it does anything.", more::web_name(c.site)),
                 }).wrap());
                 ui.add_space(4.0);
-                ui.add(Label::new(format!("Fans made {}. It isn't from the makers of {} or of GameDock, and it may stop working if they object to it.", c.name, c.game)).wrap());
+                ui.add(Label::new(format!("Fans made {}. It isn't from the makers of {} or of OneLobby, and it may stop working if they object to it.", c.name, c.game)).wrap());
                 if let Some(w) = c.warning() {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -475,7 +475,7 @@ impl App {
                 }
                 if c.get.needs_game() && url.is_some() {
                     ui.add_space(4.0);
-                    let back = if matches!(c.get, Way::SetupInGame(..)) { "" } else { " GameDock keeps a copy of any file it replaces and puts it back when you remove the client." };
+                    let back = if matches!(c.get, Way::SetupInGame(..)) { "" } else { " OneLobby keeps a copy of any file it replaces and puts it back when you remove the client." };
                     ui.add(Label::new(format!("It goes in the game's own folder, because it only works from there.{back}")).wrap());
                 }
                 ui.add_space(8.0);
@@ -514,7 +514,7 @@ impl App {
         let newer = self.fans.status.as_ref().is_some_and(|s| s.1.newer.contains(id));
         let place = self.fans.status.as_ref().and_then(|s| s.1.ready.get(id)).cloned().unwrap_or_default();
         let picked = self.saved.client_picks.contains_key(id);
-        // One that GameDock didn't set up is not its to change.
+        // One that OneLobby didn't set up is not its to change.
         let got = got.filter(|g| g.files.iter().any(|f| f.path == place) || matches!(c.get, Way::Files(..)));
         let installer = matches!(c.get, Way::Setup(..) | Way::SetupInGame(..));
         let others = CLIENTS.iter().filter(|o| o.id != c.id && o.get == c.get && matches!(c.get, Way::Keep(..))).map(|o| o.short()).collect::<Vec<_>>().join(", ");
@@ -525,7 +525,7 @@ impl App {
                 ui.set_width(460.0);
                 if sure {
                     ui.label(RichText::new(format!("Remove {}?", c.name)).font(title(21.0)));
-                    ui.add(Label::new("This takes away what GameDock installed and puts back any game file it replaced. Things the client downloaded by itself stay, and so does your game.").wrap());
+                    ui.add(Label::new("This takes away what OneLobby installed and puts back any game file it replaced. Things the client downloaded by itself stay, and so does your game.").wrap());
                     if !others.is_empty() {
                         ui.add_space(4.0);
                         ui.add(Label::new(format!("It's also the client for {others}.")).wrap());
@@ -542,7 +542,7 @@ impl App {
                     return;
                 }
                 ui.label(RichText::new(format!("{} for {}", c.name, c.short())).font(title(21.0)));
-                let state = if newer { "There's a newer version." } else if picked { "You showed GameDock where this one is. It isn't GameDock's to update or remove." } else if got.is_none() && !installer { "This one was already on your PC, so GameDock leaves updating and removing it to you." } else if got.is_some() { "GameDock looks for newer versions. Many clients also update themselves when they start." } else { "It updates itself when it starts." };
+                let state = if newer { "There's a newer version." } else if picked { "You showed OneLobby where this one is. It isn't OneLobby's to update or remove." } else if got.is_none() && !installer { "This one was already on your PC, so OneLobby leaves updating and removing it to you." } else if got.is_some() { "OneLobby looks for newer versions. Many clients also update themselves when they start." } else { "It updates itself when it starts." };
                 ui.add(Label::new(RichText::new(state).color(dim_color())).wrap());
                 ui.add(Label::new(RichText::new(place.display().to_string()).color(dim_color()).font(body(12.0))).wrap());
                 if let Some(w) = c.warning() {
@@ -601,7 +601,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(460.0);
                 ui.label(RichText::new(format!("Is this {}?", c.name)).font(title(21.0)));
-                ui.add(Label::new(format!("{} just arrived in your Downloads folder. GameDock can scan it with Windows Defender, put a copy in its own folder and open it.", file_name(file))).wrap());
+                ui.add(Label::new(format!("{} just arrived in your Downloads folder. OneLobby can scan it with Windows Defender, put a copy in its own folder and open it.", file_name(file))).wrap());
                 ui.add_space(4.0);
                 ui.add(Label::new("Only go on if you got it from its makers' page.").wrap());
                 ui.add_space(8.0);
@@ -620,7 +620,7 @@ impl App {
     }
 }
 
-/// Whether GameDock can get this client itself. Some have to go in the game's folder, so without the game only their site can help.
+/// Whether OneLobby can get this client itself. Some have to go in the game's folder, so without the game only their site can help.
 fn gets_here(way: Way, own: bool) -> bool {
     match way {
         Way::Site => false,

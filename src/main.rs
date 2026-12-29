@@ -42,16 +42,16 @@ fn main() {
         return;
     }
     if let Err(e) = std::fs::create_dir_all(&data) {
-        return complain(&format!("GameDock can't create its folder at {}: {e}", data.display()));
+        return complain(&format!("OneLobby can't create its folder at {}: {e}", data.display()));
     }
     // Two copies running at once would overwrite each other's record of installed mods.
     let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(data.join("running.lock"));
     let Ok(lock) = lock else {
-        return complain("GameDock is already open.");
+        return complain("OneLobby is already open.");
     };
     let (state, warning) = match core::State::load(&data) {
         Ok(s) => s,
-        Err(e) => return complain(&format!("GameDock can't read its saved settings: {e}")),
+        Err(e) => return complain(&format!("OneLobby can't read its saved settings: {e}")),
     };
     setup::refresh();
     installer::clear_staging(&data);
@@ -66,12 +66,12 @@ fn main() {
         centered: true,
         ..Default::default()
     };
-    let run = eframe::run_native("GameDock", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, data, state, warning, lock)))));
+    let run = eframe::run_native("OneLobby", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, data, state, warning, lock)))));
     if let Err(e) = run {
-        complain(&format!("GameDock couldn't open its window. Updating your graphics driver may help.\n\n{e}"));
+        complain(&format!("OneLobby couldn't open its window. Updating your graphics driver may help.\n\n{e}"));
     }
 }
 
 fn complain(text: &str) {
-    rfd::MessageDialog::new().set_title("GameDock").set_description(text).set_level(rfd::MessageLevel::Warning).show();
+    rfd::MessageDialog::new().set_title("OneLobby").set_description(text).set_level(rfd::MessageLevel::Warning).show();
 }

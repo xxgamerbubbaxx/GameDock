@@ -257,7 +257,7 @@ impl Made {
     }
 
     pub fn from_code(text: &str) -> Result<Made, String> {
-        let bad = "That isn't a GameDock game. Copy the whole code, from GDG1- to the end.";
+        let bad = "That isn't an OneLobby game. Copy the whole code, from GDG1- to the end.";
         let at = text.find(MARK).ok_or(bad)?;
         // Chats break long lines and people copy quotes along with it.
         let body: String = text[at + MARK.len()..].chars().filter(|c| !c.is_whitespace()).take_while(|c| c.is_ascii_alphanumeric() || "+/=".contains(*c)).collect();
@@ -265,7 +265,7 @@ impl Made {
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| "Part of the code is missing. Copy all of it and try again.")?;
         let mut json = String::new();
         archive.by_index(0).map_err(|_| bad)?.take(LIMIT).read_to_string(&mut json).map_err(|_| bad)?;
-        let made: Made = serde_json::from_str(&json).map_err(|_| "This game was made with a newer GameDock, or part of the code is missing.")?;
+        let made: Made = serde_json::from_str(&json).map_err(|_| "This game was made with a newer OneLobby, or part of the code is missing.")?;
         Ok(Made { received: true, best: None, ..made.mended() })
     }
 }

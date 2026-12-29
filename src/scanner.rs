@@ -31,7 +31,7 @@ pub fn scan(state: &State) -> Vec<Game> {
     games.extend(state.manual.iter().filter(by_hand).map(|m| Game {
         id: m.id(),
         name: m.name.clone(),
-        store: if state.shop.values().any(|g| g.program == m.path) { "GameDock store" } else { "Added by you" }.into(),
+        store: if state.shop.values().any(|g| g.program == m.path) { "OneLobby store" } else { "Added by you" }.into(),
         launch: m.path.display().to_string(),
         exe: m.exe.clone(),
         dir: m.root.clone(),

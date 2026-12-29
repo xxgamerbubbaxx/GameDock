@@ -1,4 +1,4 @@
-//! Talks to GameDock's friends server (server/worker.js) from its own thread.
+//! Talks to OneLobby's friends server (server/worker.js) from its own thread.
 //!
 //! Nothing is sent until someone turns friends on. After that the app checks in about once a
 //! minute, and friends see a name, whether the person is online, and the game being played.

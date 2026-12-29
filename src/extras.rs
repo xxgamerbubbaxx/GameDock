@@ -1,4 +1,4 @@
-//! Screens and actions around the library: save backups, year in review, controllers, the GameDock
+//! Screens and actions around the library: save backups, year in review, controllers, the OneLobby
 //! account and the startup animation.
 
 use super::*;
@@ -18,7 +18,7 @@ pub struct Shelf {
 impl App {
     // ------------------------------------------------------------ features that are switched off
 
-    /// Why a feature is off right now. GameDock Dev keeps everything on, so a fix can be tried out.
+    /// Why a feature is off right now. OneLobby Dev keeps everything on, so a fix can be tried out.
     pub(super) fn off(&self, id: &str) -> Option<String> {
         if cfg!(feature = "dev") { None } else { self.switches.off(id, &updater::current()) }
     }
@@ -51,7 +51,7 @@ impl App {
         why.is_some()
     }
 
-    /// Things GameDock does by itself every so often.
+    /// Things OneLobby does by itself every so often.
     pub(super) fn chores(&mut self, ctx: &Context) {
         let time = ctx.input(|i| i.time);
         // Asked once, before anyone can be found. Not while something else is going on.
@@ -142,7 +142,7 @@ impl App {
             }
             Act::DropSave(id, file) => {
                 self.dialog = None;
-                // Only ever one of GameDock's own copies.
+                // Only ever one of OneLobby's own copies.
                 if saves::list(&self.data, &id).iter().any(|b| b.file == file) {
                     match std::fs::remove_file(&file) {
                         Ok(()) => self.say(ctx, "The backup is deleted.", GOOD),
@@ -175,7 +175,7 @@ impl App {
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             if shelf.places.is_empty() {
-                ui.label(RichText::new("GameDock doesn't know where this game saves").font(bold(15.0)));
+                ui.label(RichText::new("OneLobby doesn't know where this game saves").font(bold(15.0)));
                 ui.add(Label::new(RichText::new("Play it once and come back, or pick the folder with its saves yourself. Some games only save online.").color(dim_color())).wrap());
             } else {
                 ui.label(RichText::new("Your saves").font(bold(15.0)));
@@ -183,7 +183,7 @@ impl App {
                     ui.add(Label::new(RichText::new(p.dir.display().to_string()).color(dim_color()).font(body(12.5))).truncate());
                 }
                 if !self.saved.no_save_backup {
-                    ui.add(Label::new(RichText::new("GameDock also copies them before it installs a mod.").color(dim_color())).wrap());
+                    ui.add(Label::new(RichText::new("OneLobby also copies them before it installs a mod.").color(dim_color())).wrap());
                 }
             }
             ui.add_space(4.0);
@@ -237,12 +237,12 @@ impl App {
         let frame = Frame::new().fill(side_color()).stroke(Stroke::new(1.0, line_color())).corner_radius(12.0).inner_margin(24.0);
         Modal::new(Id::unique("findable")).frame(frame).backdrop_color(Color32::from_black_alpha(170)).show(ctx, |ui| {
             ui.set_width(460.0);
-            ui.label(RichText::new("People can find you on GameDock").font(title(21.0)));
-            ui.add(Label::new("Others can look you up by your GameDock name and send you a friend request. They see your name and nothing else, unless you accept.").wrap());
+            ui.label(RichText::new("People can find you on OneLobby").font(title(21.0)));
+            ui.add(Label::new("Others can look you up by your OneLobby name and send you a friend request. They see your name and nothing else, unless you accept.").wrap());
             if new {
                 ui.add_space(4.0);
                 ui.add(Label::new(RichText::new("Pick the name they see. It's best not to use your real one. This also turns on Friends, so friends you accept see when you're online and what you play.").color(dim_color())).wrap());
-                look::field(ui, icon::PERSON, "found-name", &mut self.my_name, "Your GameDock name", 300.0, 24);
+                look::field(ui, icon::PERSON, "found-name", &mut self.my_name, "Your OneLobby name", 300.0, 24);
             }
             ui.add(Label::new(RichText::new("You can change this at any time in Settings under Privacy.").color(dim_color())).wrap());
             ui.add_space(8.0);
@@ -272,7 +272,7 @@ impl App {
             look_for(self);
         }
         ui.horizontal(|ui| {
-            let resp = look::search_box(ui, "find-people", &mut self.their_name, "Search by GameDock name", 300.0);
+            let resp = look::search_box(ui, "find-people", &mut self.their_name, "Search by OneLobby name", 300.0);
             ui.add_space(8.0);
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if ui.add_enabled_ui(!self.finding, |ui| button(ui, icon::SEARCH, "Search", Kind::Plain).clicked()).inner || enter && !self.finding {
@@ -400,7 +400,7 @@ impl App {
             ui.add_space(4.0);
             let counted = if r.counted > 0 { format!(" So far that's {}.", hours(r.counted)) } else { String::new() };
             if !r.whole {
-                note(ui, icon::CLOCK, dim_color(), &format!("Stores only tell GameDock your all-time hours, so the hours above aren't just from {year}. GameDock now counts each year by itself.{counted}"));
+                note(ui, icon::CLOCK, dim_color(), &format!("Stores only tell OneLobby your all-time hours, so the hours above aren't just from {year}. OneLobby now counts each year by itself.{counted}"));
             }
             note(ui, icon::SHIELD, GOOD, "This stays on your PC unless you share it.");
             ui.add_space(20.0);
@@ -423,7 +423,7 @@ impl App {
         ctx.request_repaint();
     }
 
-    // ------------------------------------------------------------ GameDock account
+    // ------------------------------------------------------------ OneLobby account
 
     pub(super) fn account_act(&mut self, ctx: &Context, act: Act) {
         let key = self.saved.account.as_ref().map(|a| a.key.clone());
@@ -502,7 +502,7 @@ impl App {
                 match left {
                     Some(s) if s <= 0.0 => say(ui, "This code has run out. Get a new one."),
                     Some(s) => {
-                        say(ui, "Open GameDock there, go to Settings, press Set up next to GameDock account, and type this code. It works once.");
+                        say(ui, "Open OneLobby there, go to Settings, press Set up next to OneLobby account, and type this code. It works once.");
                         say(ui, &format!("It lasts {} more.", if s < 60.0 { "less than a minute".into() } else { plural((s / 60.0).ceil() as usize, "minute") }));
                         ui.ctx().request_repaint_after_secs(1.0);
                     }
@@ -534,7 +534,7 @@ impl App {
                 return;
             }
             if self.saved.account.is_none() {
-                ui.label(RichText::new("Use GameDock on every PC").font(title(21.0)));
+                ui.label(RichText::new("Use OneLobby on every PC").font(title(21.0)));
                 say(ui, "Your friends, friend code, favorites, hidden games, theme and plugin choices become the same on all your PCs. Mods and save backups stay on each PC.");
                 ui.add_space(6.0);
                 ui.label(RichText::new("This is my first PC").font(bold(15.0)));
@@ -554,14 +554,14 @@ impl App {
                     }
                 });
                 ui.add_space(8.0);
-                note(ui, icon::SHIELD, GOOD, "No email, name or password. GameDock's server only keeps these settings and your friends list, and you can delete them at any time.");
+                note(ui, icon::SHIELD, GOOD, "No email, name or password. OneLobby's server only keeps these settings and your friends list, and you can delete them at any time.");
                 ui.add_space(4.0);
                 if button(ui, "", "Not now", Kind::Plain).clicked() {
                     acts.push(Act::Close);
                 }
                 return;
             }
-            ui.label(RichText::new("Your GameDock account").font(title(21.0)));
+            ui.label(RichText::new("Your OneLobby account").font(title(21.0)));
             say(ui, "Friends, favorites, hidden games, theme and plugins are the same on every PC you add.");
             ui.add_space(4.0);
             for (glyph, name, about, kind, act) in [
@@ -658,7 +658,7 @@ impl App {
             }
             Err(friends::Trouble::Unknown) => {
                 self.signed_out(ctx);
-                self.say(ctx, "This PC isn't part of your GameDock account any more. Your settings are still here.", BAD);
+                self.say(ctx, "This PC isn't part of your OneLobby account any more. Your settings are still here.", BAD);
             }
             // Offline is fine. It tries again by itself.
             Err(_) => {}
@@ -764,7 +764,7 @@ impl App {
             *clock += dt.min(1.0 / 30.0);
         }
         let t = clock.max(0.0);
-        // A key that was already down when GameDock opened doesn't count.
+        // A key that was already down when OneLobby opened doesn't count.
         let skip = t > 0.4 && t < OPEN && ctx.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, Event::Key { pressed: true, repeat: false, .. })));
         if skip {
             // Goes straight to the doors, so it never ends in a jump.
@@ -936,7 +936,7 @@ struct Review {
     /// Id, name and minutes of the five most played.
     top: Vec<(String, String, u64)>,
     minutes: u64,
-    /// The minutes are really from this year, because GameDock counted all of it.
+    /// The minutes are really from this year, because OneLobby counted all of it.
     whole: bool,
     counted: u64,
     played: usize,
@@ -979,7 +979,7 @@ mod tests {
     fn only_new_minutes_count_for_the_year() {
         let mut s = State::default();
         assert!(count_minutes(&mut s, &[game("a", 6000, 0)], 2026, 50));
-        assert!(s.diary.is_empty(), "hours from before GameDock aren't this year's");
+        assert!(s.diary.is_empty(), "hours from before OneLobby aren't this year's");
         assert!(!count_minutes(&mut s, &[game("a", 6000, 0)], 2026, 60));
         count_minutes(&mut s, &[game("a", 6030, 0), game("b", 100, 0)], 2026, 70);
         count_minutes(&mut s, &[game("a", 10, 0)], 2026, 80); // another Steam account

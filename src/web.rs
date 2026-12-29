@@ -1,7 +1,7 @@
-//! Mod sites shown inside GameDock's own window, using the Edge engine that comes with Windows.
+//! Mod sites shown inside OneLobby's own window, using the Edge engine that comes with Windows.
 //!
 //! Any https site opens here. Downloads remember where they came from, so that the installer can
-//! show mods from sites GameDock doesn't know before it installs them.
+//! show mods from sites OneLobby doesn't know before it installs them.
 
 use crate::catalog::{Origin, host_of, page_name, site_for};
 use crate::installer;
@@ -31,7 +31,7 @@ pub enum Event {
     /// The file, and the site it came from.
     Finished { url: String, file: PathBuf, from: Origin },
     Failed(String),
-    /// Edge holds back .jar files until someone confirms them, so GameDock fetches those itself.
+    /// Edge holds back .jar files until someone confirms them, so OneLobby fetches those itself.
     Fetch { url: String, name: String, from: Origin },
 }
 
@@ -231,7 +231,7 @@ impl Web {
                 });
             })
             .build_as_child(window)
-            .map_err(|_| "Couldn't open the site inside GameDock. Installing Microsoft Edge WebView2 usually fixes this.".to_string())?;
+            .map_err(|_| "Couldn't open the site inside OneLobby. Installing Microsoft Edge WebView2 usually fixes this.".to_string())?;
         // Without this, downloads still work but their bar can't tell how far they are.
         let _ = count_downloads(&view, starting);
         Ok(Web { view, _context: context, placed: None, shown: false })
@@ -248,7 +248,7 @@ impl Web {
     pub fn reload(&self) {
         let _ = self.view.reload();
     }
-    /// Gives the keyboard back to GameDock's own text boxes.
+    /// Gives the keyboard back to OneLobby's own text boxes.
     pub fn release_keys(&self) {
         let _ = self.view.focus_parent();
     }
@@ -315,13 +315,13 @@ pub fn fetch(data: &Path, url: &str, name: &str, from: Origin, progress: &Progre
     Ok((dir.join(name), from))
 }
 
-/// Downloads a file that GameDock looked up itself.
+/// Downloads a file that OneLobby looked up itself.
 pub fn fetch_file(data: &Path, f: &crate::freely::File, progress: &Progress) -> Result<PathBuf, String> {
     use ureq::ResponseExt;
     let failed = |_| "The download didn't finish. Try again.".to_string();
     let mut answer = crate::catalog::agent_with(std::time::Duration::from_secs(900)).get(&f.url).call().map_err(failed)?;
     if !crate::freely::may_come_from(f.site, &answer.get_uri().to_string()) {
-        return Err("That download comes from a place GameDock doesn't know, so I stopped it.".into());
+        return Err("That download comes from a place OneLobby doesn't know, so I stopped it.".into());
     }
     let bytes = progress.read(&mut answer, 2_000_000_000).map_err(failed)?;
     if f.sha256.as_ref().is_some_and(|h| *h != crate::updater::hash_of(&bytes)) {

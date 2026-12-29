@@ -41,7 +41,7 @@ pub struct Plan {
     pub known: Known,
     /// Other mods this one can't run without.
     pub needs: Vec<String>,
-    /// The download, when GameDock fetched it itself. Deleted together with the plan.
+    /// The download, when OneLobby fetched it itself. Deleted together with the plan.
     pub _download: Option<Staging>,
     pub _staging: Option<Staging>,
 }
@@ -81,7 +81,7 @@ pub fn clear_staging(data: &Path) {
 
 // ---------------------------------------------------------------- step 1: look, don't touch
 
-/// `site` is where GameDock itself fetched the file from, if it did.
+/// `site` is where OneLobby itself fetched the file from, if it did.
 pub fn prepare(data: &Path, file: &Path, target: &Target, site: Option<Origin>) -> Result<Plan, String> {
     look(data, file, target, site).map(|p| Plan { known: known_as(file, &p.origin), ..p })
 }
@@ -143,7 +143,7 @@ fn finish(name: String, origin: Origin, scan: Scan, root: PathBuf, files: Vec<(P
 fn layout_stalker(staging: &Path, found: &[PathBuf], game: &Path, roots: &[&str], loose: &[&str], loose_dir: &str, title: &str) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let has = |f: &Path, names: &[&str]| f.components().any(|c| names.iter().any(|n| c.as_os_str().eq_ignore_ascii_case(n)));
     if found.iter().any(|f| has(f, &["LogicMods", "ue4ss"])) {
-        return Err("This mod needs UE4SS, which GameDock can't set up for STALKER 2. Follow the steps on the mod's page.".into());
+        return Err("This mod needs UE4SS, which OneLobby can't set up for STALKER 2. Follow the steps on the mod's page.".into());
     }
     let (console, here): (Vec<PathBuf>, Vec<PathBuf>) = found.iter().cloned().partition(|f| has(f, &["PS5", "XSX", "XB1"]));
     let paks: Vec<&PathBuf> = here.iter().filter(|f| loose.contains(&extension(f).as_str())).collect();
@@ -576,7 +576,7 @@ fn on_top(mods: &[InstalledMod], at: usize) -> Option<String> {
 
 // ---------------------------------------------------------------- switching mods off and on
 
-/// Switches a mod off or on. While it is off its files wait in GameDock's folder and the game's own are back.
+/// Switches a mod off or on. While it is off its files wait in OneLobby's folder and the game's own are back.
 pub fn set_on(data: &Path, state: &Mutex<State>, mod_id: &str, on: bool, folder_now: Option<&Path>) -> Result<String, String> {
     let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
     let at = state.mods.iter().position(|m| m.id == mod_id).ok_or("That mod is already gone.")?;

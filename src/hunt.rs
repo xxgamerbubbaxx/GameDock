@@ -1,4 +1,4 @@
-//! Finds fan-made clients that GameDock didn't install: ones from before it, and ones that were
+//! Finds fan-made clients that OneLobby didn't install: ones from before it, and ones that were
 //! just downloaded. Only looks at the names of files, and nothing it sees leaves this PC.
 
 use crate::clients::{self, CLIENTS, Client};

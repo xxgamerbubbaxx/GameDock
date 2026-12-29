@@ -100,7 +100,7 @@ const NEWS_SITES: [(&str, &str); 7] = [
     ("GameSpot", "gamespot.com"), ("Dexerto", "dexerto.com"), ("Gematsu", "gematsu.com"),
 ];
 
-/// The name of a site that may be shown inside GameDock: a trusted mod site or a news site.
+/// The name of a site that may be shown inside OneLobby: a trusted mod site or a news site.
 pub fn page_name(url: &str) -> Option<&'static str> {
     let host = host_of(url)?;
     if host == "github.com" && crate::freely::knows(url) {
@@ -302,7 +302,7 @@ pub struct Mod {
     pub updated: String,
     pub image: Option<String>,
     pub url: String,
-    /// Set when GameDock can get it without its website.
+    /// Set when OneLobby can get it without its website.
     pub grab: Option<crate::freely::Grab>,
 }
 
@@ -330,7 +330,7 @@ pub fn agent_with(limit: Duration) -> ureq::Agent {
         // Tests talk to a pretend server on this PC. Published builds never do without encryption.
         .https_only(!cfg!(any(test, feature = "shots")))
         .timeout_global(Some(limit))
-        .user_agent(concat!("GameDock/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("OneLobby/", env!("CARGO_PKG_VERSION")))
         .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build())
         .build()
         .new_agent()
@@ -574,7 +574,7 @@ pub fn modrinth_files(net: &ureq::Agent, slug: &str, loader: &Loader, have: &[St
                 v => v,
             },
         };
-        let file = main_file(&version).ok_or("Modrinth has no file GameDock can install for this mod.")?;
+        let file = main_file(&version).ok_or("Modrinth has no file OneLobby can install for this mod.")?;
         // Modrinth's own number for the project. The link uses a readable name instead.
         let id = version["project_id"].as_str().unwrap_or(&project).to_string();
         if out.iter().any(|d| d.project == id) || (!out.is_empty() && have.contains(&id)) {
@@ -651,7 +651,7 @@ pub fn fetch(net: &ureq::Agent, d: &Download, dir: &Path, progress: &crate::prog
 #[derive(Clone, Debug, PartialEq)]
 pub enum Origin {
     Trusted(&'static str),
-    /// A site GameDock doesn't know. Its mods are always shown before they are installed.
+    /// A site OneLobby doesn't know. Its mods are always shown before they are installed.
     Untrusted(String),
     Unknown,
 }

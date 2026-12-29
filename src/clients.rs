@@ -1,5 +1,5 @@
 //! Fan-made clients that keep older shooters going. Each one works on the person's own copy of
-//! the game: GameDock gets the client from its makers' own address and never any game files.
+//! the game: OneLobby gets the client from its makers' own address and never any game files.
 
 use crate::core::*;
 use crate::installer::{self, Scan};
@@ -26,7 +26,7 @@ pub struct Client {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Get {
-    /// One program that is kept by GameDock and starts the game: address and file name.
+    /// One program that is kept by OneLobby and starts the game: address and file name.
     Keep(&'static str, &'static str),
     /// One program that has to sit in the game's own folder.
     InGame(&'static str, &'static str),
@@ -55,7 +55,7 @@ impl Get {
     }
 }
 
-/// What GameDock put on this PC for a client.
+/// What OneLobby put on this PC for a client.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Got {
@@ -146,7 +146,7 @@ pub struct Status {
     pub own: HashMap<&'static str, String>,
     /// What starts the client, once it is set up.
     pub ready: HashMap<&'static str, PathBuf>,
-    /// Set up by GameDock, and its makers have a newer one.
+    /// Set up by OneLobby, and its makers have a newer one.
     pub newer: HashSet<&'static str>,
 }
 
@@ -213,7 +213,7 @@ pub fn look(net: &ureq::Agent, data: &Path, games: &[Game], got: &HashMap<String
     let mut s = Status { players: players(net), ..Default::default() };
     for c in &CLIENTS {
         let game = owned(c, games);
-        // What someone picked goes first, then what GameDock set up, then what was there already.
+        // What someone picked goes first, then what OneLobby set up, then what was there already.
         let picked = picks.get(c.id).filter(|p| p.is_file()).cloned();
         let hunted = || hunted.get(c.id).filter(|p| p.is_file()).cloned();
         if let Some(p) = picked.or_else(|| find(data, c, game, &links)).or_else(hunted) {
@@ -235,7 +235,7 @@ fn find_newer(net: &ureq::Agent, got: &HashMap<String, Got>, ready: &HashMap<&'s
         .filter_map(|c| Some((c, got.get(c.id)?.clone())))
         .map(|(c, g)| {
             let net = net.clone();
-            // Most of them update themselves when they start. Then the file isn't the one GameDock got, and there is nothing to do.
+            // Most of them update themselves when they start. Then the file isn't the one OneLobby got, and there is nothing to do.
             std::thread::spawn(move || (!g.stamp.is_empty() && untouched(&g) && newest_stamp(&net, &c.get.urls()).is_some_and(|s| s != g.stamp)).then_some(c.id))
         })
         .collect();
@@ -458,7 +458,7 @@ fn put_all(data: &Path, id: &str, name: &str, items: &[(PathBuf, PathBuf)], old:
     let keep = folder(data).join("originals").join(id);
     let mut out = vec![];
     for (from, to) in items {
-        // The game's own file is copied once. A newer version goes over GameDock's file, not the game's.
+        // The game's own file is copied once. A newer version goes over OneLobby's file, not the game's.
         let before = match old.files.iter().find(|p| p.path == *to) {
             Some(p) => p.before.clone(),
             None if to.exists() && !to.starts_with(folder(data)) => {
@@ -488,7 +488,7 @@ fn put_all(data: &Path, id: &str, name: &str, items: &[(PathBuf, PathBuf)], old:
     Ok(out)
 }
 
-/// What GameDock can take away again. Installers have their own way out.
+/// What OneLobby can take away again. Installers have their own way out.
 pub fn removable(data: &Path, c: &Client, got: Option<&Got>) -> Option<Got> {
     match (c.get, got) {
         (Get::Keep(_, file), _) if folder(data).join(file).is_file() => Some(Got { files: vec![Put { path: folder(data).join(file), ..Default::default() }], ..Default::default() }),
@@ -617,7 +617,7 @@ mod tests {
         assert_eq!((at.as_path(), fs::read(&to).unwrap()), (to.as_path(), b"MZ harmless".to_vec()));
         assert!(fs::read_to_string(format!("{}:Zone.Identifier", to.display())).unwrap().contains("ZoneId=3"));
         assert!(untouched(&got) && got.files[0].before.is_some());
-        // A newer one doesn't take GameDock's own file for the game's.
+        // A newer one doesn't take OneLobby's own file for the game's.
         let newer = get(serve("200 OK", b"MZ harmless two".to_vec()), &got).unwrap().0.got.unwrap();
         assert!(!untouched(&got) && untouched(&newer));
         assert_eq!(fs::read_dir(folder(&data)).unwrap().count(), 1, "only the original is kept");

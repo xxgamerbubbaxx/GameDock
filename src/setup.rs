@@ -1,6 +1,6 @@
-//! Installs GameDock for the person who runs it, and takes it out again.
+//! Installs OneLobby for the person who runs it, and takes it out again.
 //!
-//! There is no separate installer program: GameDock-Setup.exe is GameDock under another name.
+//! There is no separate installer program: GameDock-Setup.exe is OneLobby under another name.
 //! Everything goes into the person's own folders, so Windows never asks for an administrator.
 
 use crate::core::*;
@@ -16,11 +16,13 @@ use winreg::enums::HKEY_CURRENT_USER;
 
 const PROGRAM: &str = if cfg!(feature = "dev") { "GameDock Dev.exe" } else { "GameDock.exe" };
 const ICON: &str = "GameDock.ico";
-const LINK: &str = if cfg!(feature = "dev") { "GameDock Dev.lnk" } else { "GameDock.lnk" };
+const LINK: &str = if cfg!(feature = "dev") { "OneLobby Dev.lnk" } else { "OneLobby.lnk" };
+/// The shortcut's name until 0.12.0.
+const OLD_LINK: &str = if cfg!(feature = "dev") { "GameDock Dev.lnk" } else { "GameDock.lnk" };
 const NO_WINDOW: u32 = 0x0800_0000;
 
 pub fn home() -> PathBuf {
-    env_path("LOCALAPPDATA").join("Programs").join(APP)
+    env_path("LOCALAPPDATA").join("Programs").join(OLD_NAME)
 }
 
 /// Whether the running copy is the installed one.
@@ -44,14 +46,14 @@ fn start_menu() -> PathBuf {
 }
 /// The entry under Settings > Apps.
 fn entry() -> String {
-    let name = APP;
+    let name = OLD_NAME;
     #[cfg(any(test, feature = "shots"))]
     let name = &std::env::var("GAMEDOCK_ENTRY").unwrap_or(name.into());
     format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{name}")
 }
 
 pub fn has_desktop_link() -> bool {
-    desktop().join(LINK).is_file()
+    [LINK, OLD_LINK].iter().any(|l| desktop().join(l).is_file())
 }
 
 /// Makes a shortcut to the installed copy, or to this one if it isn't installed.
@@ -61,7 +63,9 @@ pub fn add_desktop_link() -> Result<(), String> {
     if !icon.is_file() {
         let _ = fs::write(&icon, ico());
     }
-    link(&desktop().join(LINK), &exe, &icon)
+    link(&desktop().join(LINK), &exe, &icon)?;
+    let _ = fs::remove_file(desktop().join(OLD_LINK));
+    Ok(())
 }
 
 fn link(place: &Path, program: &Path, icon: &Path) -> Result<(), String> {
@@ -109,7 +113,7 @@ fn ico() -> Vec<u8> {
 
 /// Copies this program into its own folder. Returns the installed program.
 pub fn install(on_desktop: bool, in_menu: bool) -> Result<PathBuf, String> {
-    let me = std::env::current_exe().map_err(|e| format!("Couldn't find GameDock's own file: {e}"))?;
+    let me = std::env::current_exe().map_err(|e| format!("Couldn't find OneLobby's own file: {e}"))?;
     let dir = home();
     let program = dir.join(PROGRAM);
     let put = |from: &Path, to: &Path| -> io::Result<()> {
@@ -122,16 +126,20 @@ pub fn install(on_desktop: bool, in_menu: bool) -> Result<PathBuf, String> {
     if !me.as_os_str().eq_ignore_ascii_case(&program) {
         fs::create_dir_all(&dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
         put(&me, &program).map_err(|e| match e.kind() {
-            io::ErrorKind::PermissionDenied => "GameDock is open. Close it and try again.".to_string(),
-            _ => format!("Couldn't copy GameDock to {}: {e}", dir.display()),
+            io::ErrorKind::PermissionDenied => "OneLobby is open. Close it and try again.".to_string(),
+            _ => format!("Couldn't copy OneLobby to {}: {e}", dir.display()),
         })?;
         if let Some(name) = HELPER && me.with_file_name(name).is_file() {
             put(&me.with_file_name(name), &dir.join(name)).map_err(|e| format!("Couldn't copy a needed file: {e}"))?;
         }
     }
     let icon = dir.join(ICON);
-    fs::write(&icon, ico()).map_err(|e| format!("Couldn't save GameDock's picture: {e}"))?;
-    register(&program).map_err(|e| format!("GameDock is copied, but Windows wouldn't add it to the list of apps: {e}"))?;
+    fs::write(&icon, ico()).map_err(|e| format!("Couldn't save OneLobby's picture: {e}"))?;
+    register(&program).map_err(|e| format!("OneLobby is copied, but Windows wouldn't add it to the list of apps: {e}"))?;
+    // Shortcuts from before the new name would otherwise sit beside the new ones.
+    for place in [desktop(), start_menu()] {
+        rename_link(&place);
+    }
     if in_menu {
         link(&start_menu().join(LINK), &program, &icon)?;
     }
@@ -146,7 +154,7 @@ fn register(program: &Path) -> io::Result<()> {
     let dir = program.parent().unwrap_or(program);
     key.set_value("DisplayName", &APP)?;
     key.set_value("DisplayVersion", &env!("CARGO_PKG_VERSION"))?;
-    key.set_value("Publisher", &"GameDock")?;
+    key.set_value("Publisher", &"OneLobby")?;
     key.set_value("DisplayIcon", &dir.join(ICON).as_os_str())?;
     key.set_value("InstallLocation", &dir.as_os_str())?;
     key.set_value("UninstallString", &format!("\"{}\" --uninstall", program.display()))?;
@@ -155,24 +163,36 @@ fn register(program: &Path) -> io::Result<()> {
     key.set_value("NoRepair", &1u32)
 }
 
-/// Keeps the version Windows shows right after GameDock has updated itself.
+/// Gives a shortcut made before 0.12.0 the new name. It keeps pointing at the same program.
+fn rename_link(place: &Path) {
+    let (old, new) = (place.join(OLD_LINK), place.join(LINK));
+    if old.is_file() {
+        let _ = if new.exists() { fs::remove_file(old) } else { fs::rename(old, new) };
+    }
+}
+
+/// Keeps the name and version Windows shows right after OneLobby has updated itself.
 pub fn refresh() {
     if is_installed() {
         let _ = std::env::current_exe().and_then(|e| register(&e));
+        for place in [desktop(), start_menu()] {
+            rename_link(&place);
+        }
     }
 }
 
 /// Takes out what `install` put in. Settings stay, because they hold the way back for mods.
 fn uninstall() -> Result<(), String> {
     let (dir, program) = (home(), home().join(PROGRAM));
-    for l in [desktop().join(LINK), start_menu().join(LINK)] {
-        let _ = fs::remove_file(l);
+    for l in [LINK, OLD_LINK] {
+        let _ = fs::remove_file(desktop().join(l));
+        let _ = fs::remove_file(start_menu().join(l));
     }
     let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(entry());
     for f in [ICON.to_string(), format!("{PROGRAM}.old")] {
         let _ = fs::remove_file(dir.join(f));
     }
-    // A running program can't delete itself, so Windows does it a moment later. Only GameDock's own
+    // A running program can't delete itself, so Windows does it a moment later. Only OneLobby's own
     // two files are named, and the folder goes only when nothing else is in it.
     let clean = "for($i=0; $i -lt 40 -and (Test-Path -LiteralPath $env:GD_PROGRAM); $i++){ Start-Sleep -Milliseconds 300; Remove-Item -LiteralPath $env:GD_PROGRAM -Force -ErrorAction SilentlyContinue }; Remove-Item -LiteralPath $env:GD_HELPER -Force -ErrorAction SilentlyContinue; if(-not (Get-ChildItem -LiteralPath $env:GD_DIR -Force)){ Remove-Item -LiteralPath $env:GD_DIR -Force }";
     Command::new(powershell())
@@ -187,21 +207,21 @@ fn uninstall() -> Result<(), String> {
         .map_err(|e| format!("Couldn't delete the last files in {}: {e}", dir.display()))
 }
 
-/// Handles the installer's own ways of starting. False means: start GameDock as usual.
+/// Handles the installer's own ways of starting. False means: start OneLobby as usual.
 pub fn run(data: &Path) -> bool {
     let has = |a: &str| std::env::args().any(|x| x == a);
-    let tell = |text: &str, level| rfd::MessageDialog::new().set_title("GameDock").set_description(text).set_level(level).show();
+    let tell = |text: &str, level| rfd::MessageDialog::new().set_title("OneLobby").set_description(text).set_level(level).show();
     if has("--uninstall") {
         let quiet = has("--quiet");
         let mods = State::load(data).map_or(0, |s| s.0.mods.len());
-        let warn = if mods > 0 { format!("\n\nYou still have {} installed. To get your original game files back, choose No, open GameDock and remove the mods first.", plural(mods, "mod")) } else { String::new() };
+        let warn = if mods > 0 { format!("\n\nYou still have {} installed. To get your original game files back, choose No, open OneLobby and remove the mods first.", plural(mods, "mod")) } else { String::new() };
         let ask = || {
-            let text = format!("Remove GameDock from this PC? Your games aren't touched, and your GameDock settings stay in case you come back.{warn}");
-            rfd::MessageDialog::new().set_title("GameDock").set_description(text).set_buttons(rfd::MessageButtons::YesNo).set_level(rfd::MessageLevel::Warning).show() == rfd::MessageDialogResult::Yes
+            let text = format!("Remove OneLobby from this PC? Your games aren't touched, and your OneLobby settings stay in case you come back.{warn}");
+            rfd::MessageDialog::new().set_title("OneLobby").set_description(text).set_buttons(rfd::MessageButtons::YesNo).set_level(rfd::MessageLevel::Warning).show() == rfd::MessageDialogResult::Yes
         };
         if quiet || ask() {
             match uninstall() {
-                Ok(()) if !quiet => drop(tell("GameDock is removed.", rfd::MessageLevel::Info)),
+                Ok(()) if !quiet => drop(tell("OneLobby is removed.", rfd::MessageLevel::Info)),
                 Ok(()) => {}
                 Err(e) => drop(tell(&e, rfd::MessageLevel::Warning)),
             }
@@ -218,15 +238,15 @@ pub fn run(data: &Path) -> bool {
     let named = std::env::current_exe().is_ok_and(|e| e.file_stem().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("setup")));
     if named {
         let options = eframe::NativeOptions {
-            viewport: ViewportBuilder::default().with_title("GameDock Setup").with_inner_size([520.0, 400.0]).with_resizable(false).with_maximize_button(false).with_icon(look::window_icon()),
+            viewport: ViewportBuilder::default().with_title("OneLobby Setup").with_inner_size([520.0, 400.0]).with_resizable(false).with_maximize_button(false).with_icon(look::window_icon()),
             centered: true,
             ..Default::default()
         };
-        let window = eframe::run_native("GameDock Setup", options, Box::new(|cc| Ok(Box::new(Window::new(cc)))));
+        let window = eframe::run_native("OneLobby Setup", options, Box::new(|cc| Ok(Box::new(Window::new(cc)))));
         if window.is_err() {
             // No window on this PC's graphics: install with the usual choices instead.
             match install(true, true) {
-                Ok(_) => drop(tell("GameDock is installed. You'll find it on your desktop.", rfd::MessageLevel::Info)),
+                Ok(_) => drop(tell("OneLobby is installed. You'll find it on your desktop.", rfd::MessageLevel::Info)),
                 Err(e) => drop(tell(&e, rfd::MessageLevel::Warning)),
             }
         }
@@ -263,14 +283,14 @@ impl eframe::App for Window {
                 ui.painter().rect_filled(r, 10.0, fire_color());
                 ui.painter().text(r.center(), Align2::CENTER_CENTER, icon::PLAY, icons(20.0), Color32::WHITE);
                 ui.add_space(6.0);
-                ui.label(RichText::new("GAMEDOCK").font(title(30.0)));
+                ui.label(RichText::new("ONELOBBY").font(title(30.0)));
             });
             ui.add_space(10.0);
             if let Some(Ok(program)) = &self.done {
-                ui.label(RichText::new("GameDock is installed").font(title(22.0)));
-                ui.add(Label::new("You can delete this setup file. GameDock keeps itself up to date from now on.").wrap());
+                ui.label(RichText::new("OneLobby is installed").font(title(22.0)));
+                ui.add(Label::new("You can delete this setup file. OneLobby keeps itself up to date from now on.").wrap());
                 ui.add_space(24.0);
-                if launch(ui, "Open GameDock").clicked() {
+                if launch(ui, "Open OneLobby").clicked() {
                     let _ = Command::new(program).spawn();
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
@@ -293,7 +313,7 @@ impl eframe::App for Window {
             if self.work.is_some() {
                 ui.horizontal(|ui| {
                     ui.add(Spinner::new().size(22.0).color(accent_color()));
-                    ui.label("Installing GameDock");
+                    ui.label("Installing OneLobby");
                 });
             } else if launch(ui, "Install").clicked() {
                 self.done = None;
@@ -360,6 +380,30 @@ mod tests {
             let png = image::load_from_memory(&i[part(e + 12)..part(e + 12) + part(e + 8)]).unwrap();
             assert_eq!(png.width() as u8, i[e], "256 is written as 0");
         }
+    }
+
+    #[test]
+    fn old_shortcuts_get_the_new_name() {
+        let dir = std::env::temp_dir().join(format!("gamedock-rename-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (old, new) = (dir.join(OLD_LINK), dir.join(LINK));
+        rename_link(&dir);
+        assert!(!new.exists(), "nobody gets a shortcut they didn't have");
+        fs::write(&old, "a").unwrap();
+        rename_link(&dir);
+        assert!(!old.exists() && fs::read(&new).unwrap() == b"a");
+        fs::write(&old, "b").unwrap();
+        rename_link(&dir);
+        assert!(!old.exists() && fs::read(&new).unwrap() == b"a", "never two of them");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_places_from_before_the_new_name_stay() {
+        // Changing any of these would leave people without updates or settings.
+        assert!(home().ends_with(OLD_NAME) && PROGRAM.starts_with("GameDock"));
+        assert!(entry().ends_with(OLD_NAME));
+        assert!(OLD_NAME.starts_with("GameDock") && APP.starts_with("OneLobby"));
     }
 
     #[test]

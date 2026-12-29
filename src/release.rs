@@ -1,4 +1,4 @@
-//! The button that sends the running developer build to everyone. Only GameDock Dev has it.
+//! The button that sends the running developer build to everyone. Only OneLobby Dev has it.
 //!
 //! GitHub makes the developer builds from the dev branch (see dev.yml), and each one knows which
 //! upload it was made from. Releasing puts exactly that code on main, and GitHub then tests, builds
@@ -11,9 +11,9 @@ use serde_json::{Value, json};
 
 pub(super) const API: &str = "https://api.github.com/repos/xxgamerbubbaxx/GameDock";
 /// GitHub fills in most of this form from the address.
-const NEW_KEY: &str = "https://github.com/settings/personal-access-tokens/new?name=GameDock%20release%20button&description=Lets%20GameDock%20Dev%20publish%20a%20build&target_name=xxgamerbubbaxx&expires_in=90&contents=write";
+const NEW_KEY: &str = "https://github.com/settings/personal-access-tokens/new?name=GameDock%20release%20button&description=Lets%20OneLobby%20Dev%20publish%20a%20build&target_name=xxgamerbubbaxx&expires_in=90&contents=write";
 /// GitHub's newer keys only work for your own projects, so people who help out need the older kind.
-const HELPER_KEY: &str = "https://github.com/settings/tokens/new?scopes=public_repo&description=GameDock%20Dev";
+const HELPER_KEY: &str = "https://github.com/settings/tokens/new?scopes=public_repo&description=OneLobby%20Dev";
 pub(super) const KEY_NAME: &str = "GameDock Dev release key";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -43,7 +43,7 @@ struct Source {
 pub struct Desk {
     pub open: bool,
     typed: String,
-    /// Whether the person helps with someone else's GameDock. None until they say.
+    /// Whether the person helps with someone else's OneLobby. None until they say.
     helper: Option<bool>,
     key: Option<String>,
     source: Result<Source, String>,
@@ -97,7 +97,7 @@ impl Desk {
                 }
             });
             if std::panic::catch_unwind(work).is_err() {
-                tell(Step::Failed("Something went wrong in GameDock Dev. Look at GitHub to see if the build went out.".into()));
+                tell(Step::Failed("Something went wrong in OneLobby Dev. Look at GitHub to see if the build went out.".into()));
             }
         });
     }
@@ -122,7 +122,7 @@ impl Desk {
                 }
                 (Step::Building, _) => {
                     ui.label(RichText::new(format!("{VERSION} is on its way")).font(title(21.0)));
-                    say(ui, "GitHub is testing and building it. That usually takes about 6 minutes. You can close this window or GameDock, and it carries on.");
+                    say(ui, "GitHub is testing and building it. That usually takes about 6 minutes. You can close this window or OneLobby, and it carries on.");
                     ui.add_space(6.0);
                     progress_bar(ui, None);
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
@@ -133,7 +133,7 @@ impl Desk {
                 }
                 (Step::Out, _) => {
                     ui.label(RichText::new(format!("{VERSION} is out")).font(title(21.0)));
-                    say(ui, "Everyone with GameDock is offered it now, and they choose when to update. It becomes the main download on GitHub in about a day.");
+                    say(ui, "Everyone with OneLobby is offered it now, and they choose when to update. It becomes the main download on GitHub in about a day.");
                     ui.add_space(8.0);
                     if button(ui, icon::DONE, "Close", Kind::Primary).clicked() {
                         self.open = false;
@@ -196,7 +196,7 @@ impl Desk {
             ui.add(Label::new(RichText::new("GitHub needs to know it's you. Each person makes a key of their own. Which one are you?").color(dim_color())).wrap());
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if button(ui, icon::OPEN, "GameDock is on my GitHub", Kind::Primary).clicked() {
+                if button(ui, icon::OPEN, "OneLobby is on my GitHub", Kind::Primary).clicked() {
                     self.helper = Some(false);
                 }
                 if button(ui, icon::OPEN, "I was invited to help", Kind::Plain).clicked() {
@@ -211,14 +211,14 @@ impl Desk {
         };
         let lines: &[&str] = if helper {
             &[
-                "First accept the invitation to GameDock. GitHub sends it by email, and it's under your notifications there too.",
+                "First accept the invitation to OneLobby. GitHub sends it by email, and it's under your notifications there too.",
                 "1. Press Open GitHub and sign in to your own account. The form is filled in already: only public_repo is ticked.",
                 "2. Press Generate token at the bottom, copy the key and paste it here.",
                 "This kind of key can change all of your own public projects too, so keep it to yourself.",
             ]
         } else {
             &[
-                "You make a key that can change GameDock and nothing else.",
+                "You make a key that can change OneLobby and nothing else.",
                 "1. Press Open GitHub and sign in. Most of the form is filled in already.",
                 "2. Under Repository access, choose Only select repositories and pick GameDock.",
                 "3. Under Permissions, check that Contents says Read and write.",
@@ -279,7 +279,7 @@ fn source_of_this_build(data: &Path) -> Result<Source, String> {
     if let (Some(commit), Some(base)) = (option_env!("GAMEDOCK_COMMIT"), option_env!("GAMEDOCK_BASE")) {
         return Ok(Source { version: VERSION.into(), base: base.into(), files: Default::default(), commit: Some(commit.into()) });
     }
-    let missing = "GameDock doesn't have the code of this build. Update to the newest developer build first, then press the button again.";
+    let missing = "OneLobby doesn't have the code of this build. Update to the newest developer build first, then press the button again.";
     let me = std::env::current_exe().and_then(std::fs::read).map_err(|_| missing)?;
     let text = std::fs::read_to_string(data.join("dev").join("source").join(format!("{}.json", updater::hash_of(&me)))).map_err(|_| missing)?;
     let source: Source = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|_| missing)?;
@@ -327,7 +327,7 @@ pub(super) fn ask(net: &ureq::Agent, key: Option<&str>, url: &str, body: Option<
 fn refused(status: u16, v: &Value) -> String {
     match status {
         401 => "GitHub doesn't accept this key any more. Press Use another key and make a new one.".into(),
-        403 | 404 => "This key isn't allowed to change GameDock. If you were invited to help, accept the invitation on GitHub first. Otherwise make a new key for the GameDock repository, with Contents set to Read and write.".into(),
+        403 | 404 => "This key isn't allowed to change OneLobby. If you were invited to help, accept the invitation on GitHub first. Otherwise make a new key for the GameDock repository, with Contents set to Read and write.".into(),
         _ => format!("GitHub said no: {} (error {status}). Nothing was released.", v["message"].as_str().unwrap_or("no reason given")),
     }
 }
@@ -418,7 +418,7 @@ fn person(net: &ureq::Agent, api: &str, key: &str, owner: &Value) -> Value {
 fn message(version: &str) -> String {
     let notes = patch_notes();
     let lines = notes.iter().find(|n| n.0 == version).map(|n| n.1.iter().map(|l| format!("- {l}\n")).collect::<String>()).unwrap_or_default();
-    format!("GameDock {version}\n\n{lines}\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>")
+    format!("OneLobby {version}\n\n{lines}\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>")
 }
 
 /// Waits for GitHub's build to end. These pages are public, so the key stays out of it.
@@ -506,7 +506,7 @@ impl Board {
                 }
             });
             ui.add(Label::new(RichText::new("For when something has a bug. It goes off for everyone who has 0.7.0 or newer, within about half an hour, and nobody has to update. People see that it's being fixed.").color(dim_color())).wrap());
-            ui.add(Label::new(RichText::new("The next version you release has it back by itself, so the fix reaches people as soon as they update. Everything stays on in GameDock Dev, so you can test the fix.").color(dim_color())).wrap());
+            ui.add(Label::new(RichText::new("The next version you release has it back by itself, so the fix reaches people as soon as they update. Everything stays on in OneLobby Dev, so you can test the fix.").color(dim_color())).wrap());
             ui.add_space(4.0);
             if let Some(t) = &now.trouble {
                 note(ui, icon::WARNING, BAD, t);
@@ -702,13 +702,13 @@ impl Crowd {
                 }
             });
             say(ui, "Someone without access can't use Friends: nobody sees them online, finds them or hears from them. Their own games and mods keep working. It takes up to about 10 minutes.");
-            say(ui, "GameDock doesn't know who people really are, so someone could come back under a new name.");
+            say(ui, "OneLobby doesn't know who people really are, so someone could come back under a new name.");
             if let Some(t) = &seen.trouble {
                 note(ui, icon::WARNING, BAD, t);
             }
             ui.add_space(8.0);
             ui.label(RichText::new("Developers").font(title(20.0)));
-            say(ui, "People you invited on GitHub can change GameDock and release it. Remove someone there and that stops straight away.");
+            say(ui, "People you invited on GitHub can change OneLobby and release it. Remove someone there and that stops straight away.");
             if button(ui, icon::OPEN, "Manage developers on GitHub", Kind::Plain).clicked() {
                 let _ = open("https://github.com/xxgamerbubbaxx/GameDock/settings/access", "", None);
             }
@@ -729,7 +729,7 @@ impl Crowd {
                 return;
             };
             ui.horizontal(|ui| {
-                let resp = look::search_box(ui, "revoke-find", &mut self.words, "Their GameDock name or friend code", 320.0);
+                let resp = look::search_box(ui, "revoke-find", &mut self.words, "Their OneLobby name or friend code", 320.0);
                 ui.add_space(8.0);
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if ui.add_enabled_ui(!seen.busy, |ui| button(ui, icon::SEARCH, "Search", Kind::Plain).clicked()).inner || enter && !seen.busy {
@@ -920,7 +920,7 @@ pub(super) mod tests {
         ] }), "no base tree, so nothing old stays behind");
         let commit = body("POST /git/commits");
         assert_eq!((&commit["tree"], &commit["parents"], &commit["author"]["email"]), (&json!("tree"), &json!(["base"]), &json!("7+someone@users.noreply.github.com")));
-        assert!(commit["message"].as_str().unwrap().starts_with("GameDock 0.6.1\n\n- "));
+        assert!(commit["message"].as_str().unwrap().starts_with("OneLobby 0.6.1\n\n- "));
         assert_eq!(body("PATCH /git/refs/heads/main"), json!({ "sha": "commit", "force": false }));
         assert!(log.last().unwrap().0.starts_with("PATCH"), "people are only affected by the very last step");
     }
@@ -1052,7 +1052,7 @@ pub(super) mod tests {
 
     #[test]
     fn windows_keeps_the_key() {
-        let name = format!("GameDock test {}", std::process::id());
+        let name = format!("OneLobby test {}", std::process::id());
         assert_eq!(key::read(&name), None);
         assert!(key::save(&name, "github_pat_abc"));
         assert_eq!(key::read(&name).as_deref(), Some("github_pat_abc"));
