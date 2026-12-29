@@ -2,7 +2,13 @@
 
 OneLobby used to be called GameDock. Some files, folders and addresses still have the old name, so that older copies keep updating.
 
-A game launcher for Windows, written in Rust. It puts the games you already have in one place and helps you add mods from trusted sites.
+A game launcher for Windows, written in Rust. It puts the games you already have in one place, helps you add mods, and gets your friends together before you play.
+
+![A lobby with two friends ready to play](docs/lobby.jpg)
+
+| TV mode | Fan clients |
+|---|---|
+| ![Big covers on the whole screen](docs/tv-mode.jpg) | ![A page of fan clients for older shooters](docs/fan-clients.jpg) |
 
 ## Download
 
@@ -20,6 +26,11 @@ After that, OneLobby updates itself. When a new version is out, an **Update** bu
 - **Finds your games** from Steam, Xbox / Game Pass, Epic Games, GOG, Ubisoft, EA, Battle.net, Rockstar, Riot, Minecraft and Roblox. You can add anything else by hand, and it gets the same treatment: OneLobby works out which game it is and finds its artwork, mods, news and graphics presets. It also counts your play time while OneLobby is open.
 - **Searches mods** on Nexus Mods and Modrinth inside the launcher, and opens Steam Workshop, the official Farming Simulator ModHub, CurseForge, GTA5-Mods.com, Thunderstore, GameBanana, mod.io and Mod DB in the app.
 - **Has friends.** Swap a friend code to see who's online and what they're playing, whichever store the game is from. No email or password needed.
+- **Has lobbies.** Pick a game, invite friends, chat, and see when everyone is ready. Up to 8 people.
+- **Pops up alerts** by the clock when a friend comes online, starts a game or invites you. You choose which.
+- **Has a TV mode** with big covers for the couch, made for an Xbox controller.
+- **Shows your Steam achievements** and the ones you're close to, from the files Steam keeps on your PC.
+- **Can start with Windows** and keep running by the clock, if you switch that on.
 - **Shows news for every game:** official updates and patch notes, plus leaks and rumors from gaming news sites, clearly marked as unconfirmed.
 - **Sets graphics for best FPS or best looks** in Cyberpunk 2077, Farming Simulator, the Truck Simulator games and many Unreal Engine games, and puts your own settings back when you want.
 - **Tells you the best settings for your PC.** Pick a resolution and quality, and it estimates your FPS from published tests, for Cyberpunk 2077, Farming Simulator 25, GTA V Enhanced, Call of Duty and The Crew Motorfest. Other games get tips without a number.
@@ -57,7 +68,7 @@ No check catches everything. Only install mods you trust.
 - The sites inside OneLobby use Microsoft Edge WebView2, which comes with Windows 11.
 - When you open a game's page, its name may be sent to Nexus Mods to look for mods. Nothing else is shared unless you turn on friends.
 - When you start using Friends, others can find you by your OneLobby name, and OneLobby tells you so first. They see your name and nothing else. Switch it off in Settings under Privacy, and you can only be added with your code.
-- Friends is off until you turn it on. Then the friends server keeps your chosen name, your code, your friends list and the game you're playing now. Only friends you accept see when you're online and what you play. If a game you host gives OneLobby a join code, those friends get it while you play, so they can join you. Your name also shows to people you send a request to, to anyone who enters your code, and to people who search for it unless you switched that off. To limit abuse, a scrambled form of your internet address is kept for about a day when you join. "Turn off friends" deletes your name, code and friends list. The server's code is in the `server` folder. It runs on Cloudflare, with its request log turned off.
+- Friends is off until you turn it on. Then the friends server keeps your chosen name, your code, your friends list and the game you're playing now. Only friends you accept see when you're online and what you play. If a game you host gives OneLobby a join code, those friends get it while you play, so they can join you. Your name also shows to people you send a request to, to anyone who enters your code, and to people who search for it unless you switched that off. To limit abuse, a scrambled form of your internet address is kept for about a day when you join. In a lobby, everyone in it sees everyone's OneLobby name and the chat. The chat and the lobby are deleted when the last person leaves, and only the newest 100 lines are kept. "Turn off friends" deletes your name, code, friends list and anything you wrote. The server's code is in the `server` folder. It runs on Cloudflare, with its request log turned off.
 - When you add a game by hand, its name is looked up in Steam's public search to find the right artwork.
 - Opening a game's page also looks up that game's name on Thunderstore and GameBanana, to see whether they have mods for it.
 - Opening a game's news asks Steam for that game's updates. Leaks come from the public feeds of seven news sites, which aren't told which games you have.

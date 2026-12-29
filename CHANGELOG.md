@@ -2,6 +2,14 @@
 
 OneLobby shows these under Settings, and once after each update. Newest first.
 
+## 0.13.0
+- Lobbies: get your friends together before you play. Pick a game, invite friends, chat, see who's ready, and press Start.
+- Pop-up alerts by the clock when a friend comes online, starts a game or invites you. Choose which ones you want in Settings.
+- TV mode: big covers on the whole screen, made for an Xbox controller. Press F11 or pick it on the left.
+- Achievements: every Steam game shows what you've unlocked and what you're close to.
+- OneLobby can start with Windows and keep running by the clock. Both are off until you switch them on.
+- Windows now shows the name OneLobby in places like Task Manager.
+
 ## 0.12.0
 - GameDock is now called OneLobby. It's the same app, with your games, mods, friends and settings right where you left them.
 - Your desktop and Start menu shortcuts get the new name by themselves. If you pinned it to the taskbar, the pin still works.
