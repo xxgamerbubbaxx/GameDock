@@ -89,15 +89,7 @@ fn powershell() -> PathBuf {
 /// The app's picture in the sizes Windows uses.
 fn ico() -> Vec<u8> {
     let sizes = [256usize, 64, 48, 32, 16];
-    let pictures: Vec<Vec<u8>> = sizes
-        .iter()
-        .map(|n| {
-            let i = look::app_picture(*n);
-            let mut png = Vec::new();
-            let _ = image::RgbaImage::from_raw(i.width, i.height, i.rgba).unwrap().write_to(&mut io::Cursor::new(&mut png), image::ImageFormat::Png);
-            png
-        })
-        .collect();
+    let pictures: Vec<Vec<u8>> = sizes.iter().map(|n| look::app_png(*n)).collect();
     let mut out = vec![0, 0, 1, 0, sizes.len() as u8, 0];
     let mut at = 6 + 16 * sizes.len();
     for (n, p) in sizes.iter().zip(&pictures) {
@@ -189,6 +181,7 @@ fn uninstall() -> Result<(), String> {
         let _ = fs::remove_file(start_menu().join(l));
     }
     let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(entry());
+    let _ = crate::tray::start_with_windows(false);
     for f in [ICON.to_string(), format!("{PROGRAM}.old")] {
         let _ = fs::remove_file(dir.join(f));
     }

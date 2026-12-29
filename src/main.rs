@@ -5,6 +5,7 @@ mod app;
 mod catalog;
 mod clients;
 mod core;
+mod discord;
 mod fps;
 mod free;
 mod freely;
@@ -18,6 +19,7 @@ mod look;
 mod maker;
 mod news;
 mod pad;
+mod party;
 mod pictures;
 mod plugins;
 mod progress;
@@ -29,6 +31,8 @@ mod shop;
 mod studio;
 mod switches;
 mod system;
+mod tray;
+mod trophies;
 mod updater;
 mod updates;
 mod web;
@@ -47,6 +51,9 @@ fn main() {
     // Two copies running at once would overwrite each other's record of installed mods.
     let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(data.join("running.lock"));
     let Ok(lock) = lock else {
+        if tray::wake_other(&data) {
+            return;
+        }
         return complain("OneLobby is already open.");
     };
     let (state, warning) = match core::State::load(&data) {
@@ -57,16 +64,21 @@ fn main() {
     installer::clear_staging(&data);
     let _ = std::fs::remove_dir_all(web::downloads(&data));
 
+    // Started together with Windows: wait by the clock. The window shows for a moment before it can
+    // be hidden, so it starts outside the screen.
+    let quiet = std::env::args().any(|a| a == "--quiet");
+    let window = egui::ViewportBuilder::default();
+    let window = if quiet { window.with_position([-20_000.0, -20_000.0]).with_active(false) } else { window };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: window
             .with_title(core::APP)
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([900.0, 600.0])
             .with_icon(look::window_icon()),
-        centered: true,
+        centered: !quiet,
         ..Default::default()
     };
-    let run = eframe::run_native("OneLobby", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, data, state, warning, lock)))));
+    let run = eframe::run_native("OneLobby", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, data, state, warning, lock, quiet)))));
     if let Err(e) = run {
         complain(&format!("OneLobby couldn't open its window. Updating your graphics driver may help.\n\n{e}"));
     }

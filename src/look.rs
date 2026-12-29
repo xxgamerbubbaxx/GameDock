@@ -184,6 +184,9 @@ pub mod icon {
     pub const DRIVE: &str = "\u{EDA2}";
     pub const NEXT: &str = "\u{E72A}";
     pub const BLOCK: &str = "\u{E733}";
+    pub const CHAT: &str = "\u{E8BD}";
+    pub const TV: &str = "\u{E7F4}";
+    pub const LOCK: &str = "\u{E72E}";
 }
 
 pub fn body(size: f32) -> FontId { FontId::new(size, FontFamily::Proportional) }
@@ -244,6 +247,15 @@ fn paint_controls(ctx: &Context) {
 
 pub fn window_icon() -> IconData {
     app_picture(64)
+}
+
+/// The app's picture as a PNG file.
+pub fn app_png(n: usize) -> Vec<u8> {
+    let (i, mut png) = (app_picture(n), Vec::new());
+    if let Some(p) = image::RgbaImage::from_raw(i.width, i.height, i.rgba) {
+        let _ = p.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png);
+    }
+    png
 }
 
 /// A white play triangle on an orange tile, `n` pixels wide.

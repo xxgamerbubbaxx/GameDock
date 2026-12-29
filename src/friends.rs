@@ -39,6 +39,8 @@ pub struct Circle {
     pub requests: Vec<Person>,
     pub sent: Vec<Person>,
     pub blocked: Vec<Person>,
+    /// Lobbies friends asked this person into.
+    pub invites: Vec<crate::party::Invite>,
 }
 
 #[derive(Clone, Debug)]
@@ -96,7 +98,8 @@ pub fn code_text(code: &str) -> String {
     }
 }
 
-pub fn start(key: Option<String>, report: impl Fn(Report) + Send + 'static) -> Sender<Ask> {
+/// `near` is true while the window is in front, when news should come quicker.
+pub fn start(key: Option<String>, near: std::sync::Arc<std::sync::atomic::AtomicBool>, report: impl Fn(Report) + Send + 'static) -> Sender<Ask> {
     let (send, asks) = channel();
     std::thread::spawn(move || {
         let mut me = Client::new(key);
@@ -145,7 +148,8 @@ pub fn start(key: Option<String>, report: impl Fn(Report) + Send + 'static) -> S
                 other => {
                     let playing = if hidden { Default::default() } else { playing_and_code(&games) };
                     asked = false;
-                    if other.is_none() && playing == told && last.is_some_and(|t| t.elapsed() < CHECK_IN) {
+                    let pause = if near.load(std::sync::atomic::Ordering::Relaxed) { CHECK_IN / 2 } else { CHECK_IN };
+                    if other.is_none() && playing == told && last.is_some_and(|t| t.elapsed() < pause) {
                         continue;
                     }
                     last = Some(Instant::now());

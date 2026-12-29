@@ -24,7 +24,7 @@ const fn feature(id: &'static str, name: &'static str, about: &'static str) -> F
 }
 
 /// Removing mods and updating OneLobby are left out on purpose: people must always be able to do those.
-pub const FEATURES: [Feature; 14] = [
+pub const FEATURES: [Feature; 16] = [
     feature("mods", "Installing mods", "Nobody can install or update mods. Removing them and switching them off still works."),
     feature("sites", "Mod sites", "The mod sites inside OneLobby don't open."),
     feature("alerts", "Mod update alerts", "OneLobby stops looking for newer versions of mods."),
@@ -37,6 +37,8 @@ pub const FEATURES: [Feature; 14] = [
     feature("clients", "Fan clients", "The Fan clients page doesn't load and nobody can set one up. Clients people already have keep working on their own."),
     feature("shots", "Screenshots", "The Screenshots page is empty. The pictures themselves aren't touched."),
     feature("friends", "Friends", "Nobody can add friends or change anything on the Friends page."),
+    feature("lobby", "Lobbies", "Nobody can open a lobby or answer an invite."),
+    feature("trophies", "Achievements", "The Achievements tab is empty."),
     feature("plugins", "Plugins", "Plugins stop running. Themes too."),
     feature("account", "OneLobby account", "Nobody can make an account or add a PC. PCs that are already connected keep working."),
 ];

@@ -108,6 +108,13 @@ pub struct State {
     pub client_picks: HashMap<String, PathBuf>,
     /// Set once this PC is part of an OneLobby account. Then `friends_key` is that account's key too.
     pub account: Option<crate::account::Account>,
+    /// Which alerts pop up by the clock: 0 all, 1 only invites, 2 none.
+    pub alerts: u8,
+    /// Closing the window leaves OneLobby running by the clock.
+    pub stay: bool,
+    pub told_stay: bool,
+    /// Shows on Discord what is being played.
+    pub discord: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -332,6 +339,19 @@ pub fn today() -> (u16, u16, u16) {
     let mut t = unsafe { std::mem::zeroed() };
     unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
     (t.wYear, t.wMonth, t.wDay)
+}
+
+/// The time on this PC, the way its clock shows it.
+pub fn clock_text() -> String {
+    use windows_sys::Win32::Globalization::{GetTimeFormatEx, TIME_NOSECONDS};
+    let mut out = [0u16; 40];
+    let n = unsafe { GetTimeFormatEx(std::ptr::null(), TIME_NOSECONDS, std::ptr::null(), std::ptr::null(), out.as_mut_ptr(), out.len() as i32) };
+    String::from_utf16_lossy(&out[..(n.max(1) - 1) as usize])
+}
+
+/// Text the way Windows takes it.
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
 }
 
 pub fn is_christmas((month, day): (u16, u16)) -> bool {

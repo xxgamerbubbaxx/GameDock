@@ -39,6 +39,7 @@ impl App {
             Act::BackUp(_) | Act::Restore(..) => "saves",
             Act::AddPlugin(_) | Act::PluginClick(..) => "plugins",
             Act::Enter(_) | Act::NewCode("pair") => "account",
+            Act::Party(path, _) if *path != "partyleave" => "lobby",
             _ => return None,
         })
     }
@@ -686,6 +687,7 @@ impl App {
             ctx.request_repaint();
             self.pad_used = true;
             match p {
+                p if self.view == View::Tv && self.dialog.is_none() => self.tv.moves.push(p),
                 // While someone plays a game of their own, the buttons belong to that game.
                 Press::Select | Press::Play if self.view == View::Maker && self.studio.playing() => self.studio.press(p == Press::Play),
                 Press::Back if self.view == View::Maker && self.studio.inside() => self.studio.back(),
@@ -726,12 +728,12 @@ impl App {
                 _ if self.dialog.is_some() => {}
                 (Press::Play, View::Game(id)) => acts.push(Act::Play(id.clone())),
                 (Press::Previous | Press::Next, View::Game(_)) => {
-                    let tabs = [Tab::Browse, Tab::Installed, Tab::News, Tab::Graphics, Tab::Saves, Tab::Shots];
+                    let tabs = [Tab::Browse, Tab::Installed, Tab::News, Tab::Graphics, Tab::Trophies, Tab::Saves, Tab::Shots];
                     let at = tabs.iter().position(|t| *t == self.tab).unwrap_or(0);
                     acts.push(Act::Tab(tabs[turn(at, tabs.len())]));
                 }
                 (Press::Previous | Press::Next, view) => {
-                    let pages = [View::Library, View::Mods, View::Friends, View::System, View::Plugins, View::Settings];
+                    let pages = [View::Library, View::Mods, View::Friends, View::Lobby, View::System, View::Plugins, View::Settings];
                     let at = pages.iter().position(|v| v == view).unwrap_or(0);
                     acts.push(Act::Show(pages[turn(at, pages.len())].clone()));
                 }

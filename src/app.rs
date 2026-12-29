@@ -36,8 +36,12 @@ use std::sync::{Arc, Mutex};
 mod extras;
 #[path = "fans.rs"]
 mod fans;
+#[path = "lobby.rs"]
+mod lobby;
 #[path = "more.rs"]
 mod more;
+#[path = "tv.rs"]
+mod tv;
 #[cfg(feature = "dev")]
 #[path = "release.rs"]
 mod release;
@@ -51,6 +55,10 @@ enum View {
     Game(String),
     Mods,
     Friends,
+    /// Friends getting together before a game.
+    Lobby,
+    /// Full screen, for a controller.
+    Tv,
     System,
     Settings,
     Plugins,
@@ -105,6 +113,7 @@ enum Tab {
     Graphics,
     Saves,
     Shots,
+    Trophies,
 }
 
 /// The mod browser of the game page that is open.
@@ -159,6 +168,8 @@ enum Dialog {
     DropClient(&'static str),
     /// A client someone just downloaded.
     Arrived(&'static str, PathBuf),
+    /// Picks the lobby's game. Holds what is typed in the search box.
+    PartyGame(String),
     /// Shown once after an update.
     WhatsNew,
 }
@@ -186,6 +197,9 @@ enum Msg {
     /// `quick` installs straight away when nothing about the mod is unusual.
     Planned { game: String, quick: bool, result: Result<Plan, String> },
     Friends(Report),
+    Party(crate::party::Report),
+    Tray(crate::tray::Event),
+    Wall(String, Option<Vec<crate::trophies::Trophy>>),
     Web(web::Event),
     News(String, News),
     Sites(String, Vec<(String, String)>),
@@ -254,6 +268,13 @@ enum Act {
     Update,
     Quick(String, String),
     Friends(Ask),
+    /// One thing to do in the lobby, by its name on the server.
+    Party(&'static str, serde_json::Value),
+    PartyPlay,
+    Alerts(u8),
+    Stay(bool),
+    WithWindows(bool),
+    Discord(bool),
     /// Start my copy of the game a friend hosts, with their code.
     Join(u64),
     Ask(Dialog),
@@ -384,6 +405,21 @@ pub struct App {
     /// Held while open. Let go before starting the new version, which needs it.
     lock: Option<std::fs::File>,
     ask: Sender<Ask>,
+    party: Sender<crate::party::Ask>,
+    room: lobby::Room,
+    tray: crate::tray::Tray,
+    /// The window is in front. Other threads ask the server more often then.
+    near: Arc<std::sync::atomic::AtomicBool>,
+    /// The window is closed and OneLobby waits by the clock.
+    away: bool,
+    /// The key the lobby's thread has.
+    party_key: Option<String>,
+    off_screen: bool,
+    quit: bool,
+    with_windows: bool,
+    tv: tv::Tv,
+    wall: tv::Wall,
+    discord: Arc<Mutex<crate::discord::Told>>,
     circle: Option<Circle>,
     /// Why the friends list may be out of date.
     trouble: Option<String>,
@@ -473,11 +509,12 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, data: PathBuf, state: State, warning: Option<String>, lock: std::fs::File) -> App {
+    pub fn new(cc: &eframe::CreationContext<'_>, data: PathBuf, state: State, warning: Option<String>, lock: std::fs::File, quiet: bool) -> App {
         look::setup(&cc.egui_ctx);
         let (send, inbox) = channel();
         let (tell, wake) = (send.clone(), cc.egui_ctx.clone());
-        let ask = friends::start(state.friends_key.clone(), move |r| {
+        let near: Arc<std::sync::atomic::AtomicBool> = Default::default();
+        let ask = friends::start(state.friends_key.clone(), near.clone(), move |r| {
             let _ = tell.send(Msg::Friends(r));
             wake.request_repaint();
         });
@@ -486,7 +523,29 @@ impl App {
             let _ = tell.send(Msg::Plugins(r));
             wake.request_repaint();
         });
+        let (tell, wake) = (send.clone(), cc.egui_ctx.clone());
+        let party = crate::party::start(state.friends_key.clone(), near.clone(), move |r| {
+            let _ = tell.send(Msg::Party(r));
+            wake.request_repaint();
+        });
+        let (tell, wake) = (send.clone(), cc.egui_ctx.clone());
+        let tray = crate::tray::start(&data, move |e| {
+            let _ = tell.send(Msg::Tray(e));
+            wake.request_repaint();
+        });
         let mut app = App {
+            party,
+            tray,
+            near,
+            room: Default::default(),
+            away: false,
+            party_key: state.friends_key.clone(),
+            off_screen: quiet,
+            quit: false,
+            with_windows: crate::tray::starts_with_windows(),
+            tv: Default::default(),
+            wall: Default::default(),
+            discord: crate::discord::start(),
             pictures: Pictures::new(&cc.egui_ctx, &data),
             saved: state.clone(),
             state: Arc::new(Mutex::new(state)),
@@ -593,7 +652,8 @@ impl App {
             wake.request_repaint();
         });
         app.use_plugins(&cc.egui_ctx);
-        if !app.saved.no_intro && !cfg!(feature = "shots") && extras::animations_wanted() {
+        app.share_status();
+        if !quiet && !app.saved.no_intro && !cfg!(feature = "shots") && extras::animations_wanted() {
             app.intro = Some((-1.0, 0));
         }
         let version = env!("CARGO_PKG_VERSION");
@@ -779,6 +839,7 @@ impl App {
             }
             Report::Joined { key, circle } => {
                 self.change(ctx, |s| s.friends_key = Some(key));
+                self.share_status();
                 // Someone who said no before stays hidden. The page they turned it on from says the rest.
                 if self.saved.find != Some(false) && !circle.find {
                     self.change(ctx, |s| s.find = Some(true));
@@ -794,8 +855,7 @@ impl App {
                 if circle.find && self.saved.find.is_none() {
                     self.change(ctx, |s| s.find = Some(true));
                 }
-                let known = |id: u64| self.circle.as_ref().is_none_or(|c| c.requests.iter().any(|p| p.id == id));
-                let fresh = circle.requests.iter().find(|p| !known(p.id)).map(|p| p.name.clone());
+                self.friend_alerts(ctx, &circle);
                 if self.circle.as_ref().is_none_or(|c| c.name != circle.name) {
                     self.my_name = circle.name.clone();
                 }
@@ -806,13 +866,12 @@ impl App {
                 if let Some(text) = said.filter(|t| !t.is_empty()) {
                     self.their_code.clear();
                     self.say(ctx, text, GOOD);
-                } else if let Some(name) = fresh {
-                    self.say(ctx, format!("{name} wants to be friends. Open Friends to answer."), GOOD);
                 }
             }
             Report::Left => {
                 self.change(ctx, |s| s.friends_key = None);
                 self.circle = None;
+                self.share_status();
                 self.say(ctx, "Friends is off and your friends data is deleted.", GOOD);
             }
             // With an account, the next sync sorts it out.
@@ -821,6 +880,7 @@ impl App {
             Report::Off => {
                 self.change(ctx, |s| s.friends_key = None);
                 self.circle = None;
+                self.share_status();
             }
             Report::Failed { text, asked: true } => self.say(ctx, text, BAD),
             Report::Failed { text, asked: false } => self.trouble = Some(text),
@@ -963,7 +1023,10 @@ impl App {
                     self.busy = None;
                     self.lock = None;
                     match open(&exe.display().to_string(), "", exe.parent()) {
-                        Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+                        Ok(()) => {
+                            self.quit = true;
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                        }
                         Err(_) => self.say(ctx, "OneLobby is updated. Close it and open it again to use the new version.", GOOD),
                     }
                 }
@@ -972,6 +1035,10 @@ impl App {
                     self.say(ctx, e, BAD);
                 }
                 Msg::Friends(r) => self.friends_news(ctx, r),
+                Msg::Party(r) => self.party_news(ctx, r),
+                Msg::Tray(e) => self.tray_news(ctx, e),
+                Msg::Wall(id, list) if id == self.wall.game => self.wall.list = Some(list),
+                Msg::Wall(..) => {}
                 Msg::Web(e) => self.web_news(ctx, e),
                 Msg::Free(list) => {
                     self.free_busy = false;
@@ -1264,7 +1331,7 @@ impl App {
         }
     }
 
-    fn share_games(&self) {
+    fn share_games(&mut self) {
         let entry = |g: &Game| plugins::Entry {
             id: g.id.clone(),
             name: g.name.clone(),
@@ -1279,6 +1346,21 @@ impl App {
         let mine: Vec<Game> = self.games.iter().filter(|g| g.id.starts_with("manual:")).cloned().collect();
         *self.timed.lock().unwrap_or_else(|e| e.into_inner()) = friends::playables(&mine, &[]);
         let _ = self.ask.send(Ask::Games(friends::playables(&self.games, &self.saved.hidden)));
+        self.share_status();
+    }
+
+    /// Keeps the lobby's key and the Discord status in step with everything else.
+    fn share_status(&mut self) {
+        if self.party_key != self.saved.friends_key {
+            self.party_key = self.saved.friends_key.clone();
+            (self.room.party, self.room.busy) = (None, false);
+            self.room.invites.clear();
+            let _ = self.party.send(crate::party::Ask::Key(self.party_key.clone()));
+        }
+        let mut told = self.discord.lock().unwrap_or_else(|e| e.into_inner());
+        told.on = self.saved.discord;
+        told.games = friends::playables(&self.games, &self.saved.hidden);
+        told.party = self.room.party.as_ref().map_or(0, |p| p.people.len());
     }
 
     fn show(&mut self, ctx: &Context, view: View) {
@@ -1296,6 +1378,11 @@ impl App {
         if self.studio.playing() {
             self.studio.back();
         }
+        if (self.view == View::Tv) != (view == View::Tv) && !cfg!(feature = "shots") {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(view == View::Tv));
+        }
+        self.tv.moves.clear();
+        self.wall = Default::default();
         self.view = view;
         self.outside = None;
         self.pad_home = None;
@@ -1303,7 +1390,7 @@ impl App {
         if let View::Plugin(id) = &self.view {
             self.pages.remove(id);
         }
-        if self.view == View::Friends && self.saved.friends_key.is_some() {
+        if matches!(self.view, View::Friends | View::Lobby) && self.saved.friends_key.is_some() {
             let _ = self.ask.send(Ask::CheckIn);
         }
         if let View::Game(id) = &self.view {
@@ -1361,7 +1448,9 @@ impl App {
                     self.dialog = None;
                 }
                 let Some(g) = self.game(&id).cloned() else { return };
-                match open(&g.launch, &g.args, g.dir.as_deref()) {
+                // Test copies never start a real game.
+                let started = if cfg!(feature = "shots") { Ok(()) } else { open(&g.launch, &g.args, g.dir.as_deref()) };
+                match started {
                     Ok(()) => {
                         self.say(ctx, format!("Starting {}", g.name), GOOD);
                         self.change(ctx, |s| {
@@ -1434,6 +1523,9 @@ impl App {
                 self.tab = t;
                 if let (Tab::Saves, View::Game(id)) = (t, self.view.clone()) {
                     self.open_shelf(&id);
+                }
+                if let (Tab::Trophies, View::Game(id)) = (t, self.view.clone()) {
+                    self.load_wall(ctx, &id);
                 }
             }
             Act::Sort(s) => {
@@ -1568,6 +1660,19 @@ impl App {
                     }
                     Err(e) => self.say(ctx, format!("Couldn't start {}. {e}", g.name), BAD),
                 }
+            }
+            Act::Party(..) | Act::PartyPlay => self.lobby_act(ctx, act),
+            Act::Alerts(n) => self.change(ctx, |s| s.alerts = n),
+            Act::Stay(on) => self.change(ctx, |s| s.stay = on),
+            Act::WithWindows(on) => match crate::tray::start_with_windows(on) {
+                // Without this, closing the window once would end the alerts.
+                Ok(()) if on => self.change(ctx, |s| s.stay = true),
+                Ok(()) => {}
+                Err(e) => self.say(ctx, e, BAD),
+            },
+            Act::Discord(on) => {
+                self.change(ctx, |s| s.discord = on);
+                self.share_status();
             }
             Act::Friends(ask) => {
                 self.dialog = None;
@@ -1960,6 +2065,7 @@ impl App {
             row(ui, icon::SHOP, "Your store", self.view == View::Stock, Act::Show(View::Stock));
             row(ui, icon::PERSON, "People's access", self.view == View::People, Act::Show(View::People));
         }
+        row(ui, icon::TV, "TV mode", false, Act::Show(View::Tv));
         row(ui, icon::GAME, "Make a game", self.view == View::Maker, Act::Show(View::Maker));
         row(ui, icon::SHOP, "OneLobby store", self.view == View::Shop, Act::Show(View::Shop));
         row(ui, icon::FRIENDS, "Fan clients", self.view == View::Clients, Act::Show(View::Clients));
@@ -1979,15 +2085,17 @@ impl App {
             ui.spacing_mut().item_spacing.x = 3.0;
             let asking = self.circle.as_ref().map_or(0, |c| c.requests.len());
             let friends = if asking > 0 { format!("Friends ({asking} new)") } else { "Friends".into() };
+            let news = self.room.invites.len() + self.unread();
+            let lobby = if news > 0 { format!("Lobby ({news} new)") } else { "Lobby".into() };
             let on_mods = matches!(self.view, View::Mods | View::Web(None));
             let on_library = matches!(self.view, View::Library | View::Game(_) | View::Web(Some(_)));
             let tabs = [
                 (icon::LIBRARY, "Library", on_library, View::Library), (icon::MODS, "Mods", on_mods, View::Mods),
-                (icon::FRIENDS, &friends, self.view == View::Friends, View::Friends), (icon::CHART, "System", self.view == View::System, View::System),
+                (icon::FRIENDS, &friends, self.view == View::Friends, View::Friends), (icon::CHAT, &lobby, self.view == View::Lobby, View::Lobby), (icon::CHART, "System", self.view == View::System, View::System),
                 (icon::PLUGIN, "Plugins", matches!(self.view, View::Plugins | View::Plugin(_)), View::Plugins),
                 (icon::SETTINGS, "Settings", matches!(self.view, View::Settings | View::Notes), View::Settings),
             ];
-            let narrow = ui.available_width() < 700.0;
+            let narrow = ui.available_width() < 790.0;
             for (glyph, label, on, to) in tabs {
                 let hide = narrow && !on;
                 let text = ui.painter().layout_no_wrap(if hide { String::new() } else { label.into() }, bold(13.5), if on { ink_color() } else { dim_color() });
@@ -2499,6 +2607,13 @@ impl App {
                     }
                 });
             }
+            if crate::discord::ready() {
+                line(ui, "Show my game on Discord", "Puts the game you're playing on your Discord profile while OneLobby is open, and that you're in a lobby. Games you hide in your library are never shown.", &mut |ui| {
+                    if switch(ui, self.saved.discord, "Show my game on Discord") {
+                        acts.push(Act::Discord(!self.saved.discord));
+                    }
+                });
+            }
             line(ui, "Friends", if on { "On. You can delete your name, code and friends list there at any time." } else { "Off. Nothing about you is shared." }, &mut |ui| {
                 if button(ui, icon::FRIENDS, "Open", Kind::Plain).clicked() {
                     acts.push(Act::Show(View::Friends));
@@ -2506,6 +2621,25 @@ impl App {
             });
             ui.add_space(12.0);
             ui.label(RichText::new("General").font(title(20.0)));
+            line(ui, "Pop-up alerts", "Shows a message by the clock when a friend comes online, starts a game, invites you or writes in your lobby. Windows holds them back during full-screen games and when Do Not Disturb is on.", &mut |ui| {
+                ui.allocate_ui_with_layout(vec2(206.0, 36.0), Layout::left_to_right(Align::Center), |ui| {
+                    if let Some(n) = choice(ui, self.saved.alerts, &lobby::ALERTS) {
+                        acts.push(Act::Alerts(n));
+                    }
+                });
+            });
+            let with = self.with_windows;
+            line(ui, "Start with Windows", "Opens quietly by the clock when you turn on your PC, so alerts work and friends see you.", &mut |ui| {
+                if switch(ui, with, "Start with Windows") {
+                    self.with_windows = !with;
+                    acts.push(Act::WithWindows(!with));
+                }
+            });
+            line(ui, "Keep running when I close it", "Closing the window leaves OneLobby by the clock. Right-click it there to quit.", &mut |ui| {
+                if switch(ui, self.saved.stay, "Keep running when I close it") {
+                    acts.push(Act::Stay(!self.saved.stay));
+                }
+            });
             line(ui, "Patch notes", "See what changed in each version.", &mut |ui| {
                 if button(ui, icon::NEWS, "Read", Kind::Plain).clicked() {
                     acts.push(Act::Show(View::Notes));
@@ -2849,7 +2983,7 @@ impl App {
             ui.horizontal(|ui| {
                 let newer = mine.iter().filter(|m| self.newer.contains_key(&m.id)).count();
                 let count = if newer > 0 { format!("Installed ({})  ·  {}", mine.len(), plural(newer, "update")) } else { format!("Installed ({})", mine.len()) };
-                if let Some(t) = choice(ui, self.tab, &[(Tab::Browse, "Browse mods"), (Tab::Installed, &count), (Tab::News, "News and leaks"), (Tab::Graphics, "Graphics"), (Tab::Saves, "Saves"), (Tab::Shots, "Screenshots")]) {
+                if let Some(t) = choice(ui, self.tab, &[(Tab::Browse, "Browse mods"), (Tab::Installed, &count), (Tab::News, "News and leaks"), (Tab::Graphics, "Graphics"), (Tab::Trophies, "Achievements"), (Tab::Saves, "Saves"), (Tab::Shots, "Screenshots")]) {
                     acts.push(Act::Tab(t));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2863,6 +2997,7 @@ impl App {
             match self.tab {
                 Tab::Installed => self.installed(ui, &mine, acts),
                 Tab::Saves => self.saves_tab(ui, &g, acts),
+                Tab::Trophies => self.trophies_tab(ui, &g),
                 Tab::Shots => if !self.off_note(ui, "shots") { self.shot_grid(ui, Some(&g.id), acts) },
                 Tab::Browse => match profile.blocked {
                     Some(why) => note(ui, icon::SHIELD, accent_color(), why),
@@ -3851,7 +3986,7 @@ impl App {
             return;
         }
         let shown = match &self.dialog {
-            None | Some(Dialog::Surprise(_) | Dialog::Edit(_) | Dialog::Account | Dialog::Findable | Dialog::Groups { .. } | Dialog::Group { .. } | Dialog::Shot { .. } | Dialog::Client(_) | Dialog::ManageClient(_) | Dialog::DropClient(_) | Dialog::Arrived(..)) => return,
+            None | Some(Dialog::Surprise(_) | Dialog::Edit(_) | Dialog::Account | Dialog::Findable | Dialog::Groups { .. } | Dialog::Group { .. } | Dialog::Shot { .. } | Dialog::Client(_) | Dialog::ManageClient(_) | Dialog::DropClient(_) | Dialog::Arrived(..) | Dialog::PartyGame(_)) => return,
             Some(Dialog::DropItem { id, name }) => modal("drop-item").show(ctx, |ui| {
                 ui.set_width(420.0);
                 ui.label(RichText::new(format!("Take {name} off this PC?")).font(title(21.0)));
@@ -4106,6 +4241,9 @@ impl App {
         if ctx.input(|i| i.key_pressed(Key::F5)) {
             acts.push(Act::Rescan);
         }
+        if ctx.input(|i| i.key_pressed(Key::F11)) {
+            acts.push(Act::Show(if self.view == View::Tv { View::Library } else { View::Tv }));
+        }
         if ctx.input(|i| i.modifiers.command && (i.key_pressed(Key::F) || i.key_pressed(Key::K))) {
             let id = match self.view {
                 View::Game(_) if ctx.input(|i| i.key_pressed(Key::F)) => "mods",
@@ -4136,11 +4274,21 @@ impl eframe::App for App {
         self.feed_pad(ctx, input);
     }
 
+    /// Also runs while the window is closed and OneLobby waits by the clock.
+    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.receive(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.receive(&ctx);
         let mut acts = Vec::new();
         self.keys_and_drops(&ctx, &mut acts);
+        self.put_away(&ctx);
+        if self.off_screen && !self.away {
+            self.go_away(&ctx);
+        }
+        let front = ctx.input(|i| i.viewport().focused.unwrap_or(true)) && !self.away;
+        self.near.store(front, std::sync::atomic::Ordering::Relaxed);
         // People leave OneLobby open for days. Developer builds come more often, so OneLobby Dev looks more often.
         let time = ctx.input(|i| i.time);
         if time - self.looked > if cfg!(feature = "dev") { 120.0 } else { 3.0 * 3600.0 } && self.busy.is_none() {
@@ -4157,18 +4305,23 @@ impl eframe::App for App {
             self.pictures.get("photo", 2560, || Some(Source::File(file)))
         });
         look::backdrop(ui, photo.as_ref(), self.saved.photo_dark.unwrap_or(0));
+        if self.view != View::Tv {
         let status = Frame::new().fill(surface(side_color(), 0.55)).inner_margin(Margin::symmetric(14, 0));
         egui::Panel::bottom("status").exact_size(28.0).resizable(false).show_separator_line(true).frame(status).show(ui, |ui| self.status_bar(ui));
         let side = Frame::new().fill(surface(side_color(), 0.55)).inner_margin(Margin::symmetric(12, 14));
         egui::Panel::left("side").exact_size(230.0).resizable(false).show_separator_line(true).frame(side).show(ui, |ui| self.sidebar(ui, &mut acts));
         let top = Frame::new().fill(surface(side_color(), 0.55)).inner_margin(Margin::symmetric(16, 11));
         egui::Panel::top("top").exact_size(56.0).resizable(false).show_separator_line(true).frame(top).show(ui, |ui| self.top_bar(ui, &mut acts));
+        }
         let main = Frame::new().fill(surface(bg_color(), 0.0)).inner_margin(Margin { left: 24, right: 16, top: 16, bottom: 0 });
+        let main = if self.view == View::Tv { Frame::NONE } else { main };
         CentralPanel::default().frame(main).show(ui, |ui| match self.view.clone() {
             View::Library => self.library(ui, &mut acts),
             View::Game(id) => self.game_page(ui, &id, &mut acts),
             View::Mods => self.mods_page(ui, &mut acts),
             View::Friends => self.friends_page(ui, &mut acts),
+            View::Lobby => self.lobby_page(ui, &mut acts),
+            View::Tv => self.tv_page(ui, &mut acts),
             View::System => self.system_page(ui, &mut acts),
             View::Settings => self.settings_page(ui, &mut acts),
             View::Notes => self.notes_page(ui, &mut acts),
@@ -4189,7 +4342,7 @@ impl eframe::App for App {
             View::Plugin(id) => self.plugin_page(ui, &id, &mut acts),
             View::Web(game) => self.web_page(ui, game, &mut acts),
         });
-        if self.festive() {
+        if self.festive() && self.view != View::Tv {
             let time = ctx.input(|i| i.time);
             if self.web_room.is_none() {
                 look::snow(ui, ctx.content_rect(), time);
@@ -4213,6 +4366,7 @@ impl eframe::App for App {
         self.client_dialog(&ctx, &mut acts);
         self.manage_dialog(&ctx, &mut acts);
         self.arrived_dialog(&ctx, &mut acts);
+        self.party_game_dialog(&ctx, &mut acts);
         self.await_client(&ctx);
         self.toast(&ctx);
         self.place_web(&ctx, frame);
@@ -4465,7 +4619,7 @@ mod shots {
                             self.act(ctx, Act::KeepGroup { old, name, games, stay: false });
                         }
                         Some(Dialog::Restore { game, file, .. }) => self.act(ctx, Act::Restore(game, file)),
-                        Some(Dialog::Account) => {}
+                        Some(Dialog::Account | Dialog::PartyGame(_)) => {}
                         Some(Dialog::Findable) => self.act(ctx, Act::Findable(true)),
                         Some(Dialog::DropAccount) => self.act(ctx, Act::DropAccount),
                         Some(Dialog::DropSave { game, file, .. }) => self.act(ctx, Act::DropSave(game, file)),
@@ -4489,7 +4643,7 @@ mod shots {
                     "friends" => self.act(ctx, Act::Show(View::Friends)),
                     "system" => self.act(ctx, Act::Show(View::System)),
                     "tab" => {
-                        let tab = match arg.as_str() { "news" => Tab::News, "saves" => Tab::Saves, "installed" => Tab::Installed, "shots" => Tab::Shots, _ => Tab::Graphics };
+                        let tab = match arg.as_str() { "news" => Tab::News, "saves" => Tab::Saves, "installed" => Tab::Installed, "trophies" => Tab::Trophies, "shots" => Tab::Shots, _ => Tab::Graphics };
                         self.act(ctx, Act::Tab(tab));
                     }
                     "enter" => self.act(ctx, Act::Enter(Some(arg).filter(|a| !a.is_empty()))),
@@ -4508,6 +4662,25 @@ mod shots {
                         self.act(ctx, Act::Grab(id, m));
                     }
                     "review" => self.act(ctx, Act::Show(View::Review)),
+                    "tv" => self.act(ctx, Act::Show(View::Tv)),
+                    "lobby" => self.act(ctx, Act::Show(View::Lobby)),
+                    // "partymake,{json}"
+                    "party" => {
+                        let (path, body) = arg.split_once(',').unwrap();
+                        let path = ["partymake", "partyready", "partygame", "partystart", "partysay", "partyleave"].into_iter().find(|p| *p == path).unwrap();
+                        self.act(ctx, Act::Party(path, serde_json::from_str(body).unwrap()));
+                    }
+                    "party-invite" => {
+                        let id = self.circle.as_ref().unwrap().friends.iter().find(|p| p.name == arg).unwrap().id;
+                        self.act(ctx, Act::Party("partyinvite", serde_json::json!({ "id": id })));
+                    }
+                    "party-join" => {
+                        let id = self.room.invites[0].id;
+                        self.act(ctx, Act::Party("partyjoin", serde_json::json!({ "id": id })));
+                    }
+                    "party-pick" => self.dialog = Some(Dialog::PartyGame(arg)),
+                    "alert" => self.tray.alert(&arg, "This is a test."),
+                    "hide" => self.go_away(ctx),
                     "maker" => self.act(ctx, Act::Show(View::Maker)),
                     "screens" => self.act(ctx, Act::Show(View::Shots)),
                     "space" => self.act(ctx, Act::Show(View::Space)),
