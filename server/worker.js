@@ -12,6 +12,9 @@
 //
 // People can be found by their name if their app said so. It asks them first, and finding shows a
 // name and nothing else.
+//
+// Friends can sit together in a lobby: a game, who is ready, and a short chat. Everyone in it sees
+// everyone's name. A lobby and its chat are deleted when the last person leaves.
 
 const ONLINE_FOR = 150; // seconds since the app last checked in
 const MAX_LINKS = 300;
@@ -26,6 +29,12 @@ const REVOKED = "https://raw.githubusercontent.com/xxgamerbubbaxx/GameDock/switc
 const LOOK_EVERY = 300; // seconds between looks at that list
 const MAX_PCS = 20;
 const MAX_SETTINGS = 20000;
+const LOBBY_SEATS = 8;
+const LOBBIES_A_DAY = 100;
+const INVITES_A_DAY = 200;
+const SEAT_FOR = 240; // seconds without a sign of life before someone's seat is free again
+const INVITE_FOR = 900; // seconds
+const LINES = 100; // kept per lobby
 const LETTERS = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"; // no 0/O or 1/I/L
 
 const TABLES = [
@@ -51,6 +60,19 @@ const TABLES = [
   `CREATE TABLE IF NOT EXISTS findable (person INTEGER PRIMARY KEY)`,
   // The game someone hosts right now. Gone as soon as they stop.
   `CREATE TABLE IF NOT EXISTS hosting (who INTEGER PRIMARY KEY, code TEXT NOT NULL)`,
+  // starts counts how often the owner pressed Start, so every app notices once.
+  `CREATE TABLE IF NOT EXISTS lobbies (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL, game TEXT NOT NULL DEFAULT '', starts INTEGER NOT NULL DEFAULT 0)`,
+  // One seat per person, so nobody is in two lobbies.
+  `CREATE TABLE IF NOT EXISTS seats (
+     who INTEGER PRIMARY KEY, lobby INTEGER NOT NULL, ready INTEGER NOT NULL DEFAULT 0, joined INTEGER NOT NULL, seen INTEGER NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS seats_lobby ON seats (lobby)`,
+  `CREATE TABLE IF NOT EXISTS invites (
+     whom INTEGER NOT NULL, lobby INTEGER NOT NULL, asker INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (whom, lobby))`,
+  // who is 0 for lines like "Ann joined".
+  `CREATE TABLE IF NOT EXISTS lines (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, lobby INTEGER NOT NULL, who INTEGER NOT NULL, name TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS lines_lobby ON lines (lobby, id)`,
 ];
 let ready = false;
 
@@ -126,9 +148,9 @@ const pair = (x, y) => (x < y ? [x, y] : [y, x]);
 
 const newKey = () => [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, "0")).join("");
 
-/** Counts what one internet connection does in a day. */
-async function limit(db, request, kind, most, text) {
-  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+/** Counts what one internet connection, or one person by their number, does in a day. */
+async function limit(db, from, kind, most, text) {
+  const ip = typeof from === "number" ? `person ${from}` : from.headers.get("CF-Connecting-IP") || "unknown";
   // One home usually has a whole block of IPv6 addresses.
   const place = await fingerprint(kind + today() + "|" + (ip.includes(":") ? ip.split(":").slice(0, 4).join(":") : ip));
   await db.prepare("DELETE FROM joins WHERE day < ?1").bind(today()).run();
@@ -254,8 +276,98 @@ const gone = (db, id) => [
   db.prepare("DELETE FROM findable WHERE person = ?1").bind(id),
   db.prepare("UPDATE accounts SET person = NULL WHERE person = ?1").bind(id),
   db.prepare("DELETE FROM hosting WHERE who = ?1").bind(id),
+  db.prepare("DELETE FROM seats WHERE who = ?1").bind(id),
+  db.prepare("DELETE FROM lines WHERE who = ?1").bind(id),
+  db.prepare("DELETE FROM invites WHERE whom = ?1 OR asker = ?1").bind(id),
   db.prepare("DELETE FROM people WHERE id = ?1").bind(id),
+  ...tidy(db),
 ];
+
+/** Frees seats nobody sits in any more, hands lobbies on, and deletes the empty ones. */
+const tidy = (db) => [
+  db.prepare("DELETE FROM seats WHERE seen < ?1").bind(now() - SEAT_FOR),
+  db.prepare(
+    `UPDATE lobbies SET owner = (SELECT who FROM seats WHERE lobby = lobbies.id ORDER BY joined, who LIMIT 1)
+     WHERE EXISTS (SELECT 1 FROM seats WHERE lobby = lobbies.id) AND NOT EXISTS (SELECT 1 FROM seats WHERE lobby = lobbies.id AND who = lobbies.owner)`,
+  ),
+  db.prepare("DELETE FROM lobbies WHERE NOT EXISTS (SELECT 1 FROM seats WHERE lobby = lobbies.id)"),
+  db.prepare("DELETE FROM lines WHERE NOT EXISTS (SELECT 1 FROM lobbies WHERE id = lines.lobby)"),
+  db.prepare("DELETE FROM invites WHERE at < ?1 OR NOT EXISTS (SELECT 1 FROM lobbies WHERE id = invites.lobby)").bind(now() - INVITE_FOR),
+];
+
+/** Lobbies friends asked me into. */
+const invited = (db, me) =>
+  db
+    .prepare(
+      `SELECT i.lobby AS id, p.name AS name, l.game FROM invites i JOIN lobbies l ON l.id = i.lobby JOIN people p ON p.id = i.asker
+       WHERE i.whom = ?1 AND i.at >= ?2 AND EXISTS (SELECT 1 FROM seats WHERE lobby = i.lobby AND seen >= ?3)
+       AND NOT EXISTS (SELECT 1 FROM blocks WHERE who = ?1 AND whom = i.asker) ORDER BY i.at DESC LIMIT 10`,
+    )
+    .bind(me.id, now() - INVITE_FOR, now() - SEAT_FOR);
+
+const seatOf = (db, me) =>
+  db.prepare("SELECT s.lobby, s.ready, s.seen, l.owner, l.game, l.starts FROM seats s JOIN lobbies l ON l.id = s.lobby WHERE s.who = ?1").bind(me.id).first();
+
+/** My lobby, or a clear answer when I'm not in one. */
+async function mySeat(db, me, owner = false) {
+  const seat = await seatOf(db, me);
+  if (!seat) refuse("You aren't in a lobby any more.", 404);
+  if (owner && seat.owner !== me.id) refuse("Only the person who runs the lobby can do that.", 403);
+  return seat;
+}
+
+const line = (db, lobby, who, name, text) =>
+  db.prepare("INSERT INTO lines (lobby, who, name, text, at) VALUES (?1, ?2, ?3, ?4, ?5)").bind(lobby, who, name, text, now());
+
+async function standUp(db, me) {
+  const seat = await seatOf(db, me);
+  if (!seat) return;
+  await db.batch([db.prepare("DELETE FROM seats WHERE who = ?1").bind(me.id), line(db, seat.lobby, 0, "", `${me.name} left`), ...tidy(db)]);
+}
+
+/** Everything the Lobby page shows. */
+async function party(db, me, after = 0) {
+  let seat = await seatOf(db, me);
+  if (seat && now() - seat.seen >= 30) {
+    await db.batch([db.prepare("UPDATE seats SET seen = ?1 WHERE who = ?2").bind(now(), me.id), ...tidy(db)]);
+    seat = await seatOf(db, me);
+  }
+  if (!seat) return { party: null, invites: (await invited(db, me).all()).results };
+  const from = Number.isSafeInteger(after) && after > 0 ? after : 0;
+  const [seats, lines, invites, asked] = await db.batch([
+    db.prepare("SELECT p.id, p.name, s.ready FROM seats s JOIN people p ON p.id = s.who WHERE s.lobby = ?1 ORDER BY s.joined, s.who").bind(seat.lobby),
+    // Nobody reads what someone they blocked says.
+    db
+      .prepare(
+        `SELECT id, who, name, text, ?4 - at AS ago FROM lines WHERE lobby = ?1 AND id > ?2
+         AND NOT EXISTS (SELECT 1 FROM blocks WHERE who = ?3 AND whom = lines.who) ORDER BY id DESC LIMIT ${LINES}`,
+      )
+      .bind(seat.lobby, from, me.id, now()),
+    invited(db, me),
+    db.prepare("SELECT whom FROM invites WHERE lobby = ?1 AND at >= ?2").bind(seat.lobby, now() - INVITE_FOR),
+  ]);
+  return {
+    party: {
+      id: seat.lobby,
+      me: me.id,
+      owner: seat.owner,
+      game: seat.game,
+      starts: seat.starts,
+      people: seats.results.map((p) => ({ ...p, ready: !!p.ready })),
+      lines: lines.results.reverse(),
+      asked: asked.results.map((i) => i.whom),
+    },
+    invites: invites.results,
+  };
+}
+
+/** Friends who both said yes, and haven't blocked each other. */
+async function areFriends(db, x, y) {
+  return !!(await db
+    .prepare("SELECT 1 FROM links WHERE a = ?1 AND b = ?2 AND ok = 1 AND NOT EXISTS (SELECT 1 FROM blocks WHERE (who = ?1 AND whom = ?2) OR (who = ?2 AND whom = ?1))")
+    .bind(...pair(x, y))
+    .first());
+}
 
 /** For keys that belong to an account. */
 const accountActions = {
@@ -313,7 +425,7 @@ const accountActions = {
 
 /** Everything the Friends tab shows. */
 async function view(db, me) {
-  const [links, blocked, find] = await db.batch([
+  const [links, blocked, find, invites] = await db.batch([
     db
       .prepare(
         `SELECT p.id, p.name, p.playing, p.hidden, p.seen, l.ok, l.asker, h.code AS room FROM links l
@@ -324,8 +436,9 @@ async function view(db, me) {
       .bind(me.id),
     db.prepare("SELECT p.id, p.name FROM blocks b JOIN people p ON p.id = b.whom WHERE b.who = ?1").bind(me.id),
     db.prepare("SELECT 1 FROM findable WHERE person = ?1").bind(me.id),
+    invited(db, me),
   ]);
-  const out = { name: me.name, code: me.code, hidden: !!me.hidden, find: find.results.length > 0, friends: [], requests: [], sent: [], blocked: blocked.results };
+  const out = { name: me.name, code: me.code, hidden: !!me.hidden, find: find.results.length > 0, friends: [], requests: [], sent: [], blocked: blocked.results, invites: invites.results };
   for (const p of links.results) {
     const who = { id: p.id, name: p.name };
     if (p.ok) {
@@ -475,8 +588,135 @@ const actions = {
   },
 
   async leave(db, me) {
+    await standUp(db, me);
     await db.batch(gone(db, me.id));
     return { left: true };
+  },
+
+  // ---------------------------------------------------------------- lobbies
+
+  /** The app looking at its lobby. */
+  party: (db, me, body) => party(db, me, body.after),
+
+  async partymake(db, me, body) {
+    await limit(db, me.id, "lobby", LOBBIES_A_DAY, "That's a lot of lobbies for one day. Try again tomorrow.");
+    await standUp(db, me);
+    const { id } = await db.prepare("INSERT INTO lobbies (owner, game) VALUES (?1, ?2) RETURNING id").bind(me.id, clean(body.game, 80)).first();
+    await db.batch([
+      db.prepare("INSERT INTO seats (who, lobby, joined, seen) VALUES (?1, ?2, ?3, ?3) ON CONFLICT (who) DO UPDATE SET lobby = excluded.lobby, ready = 0, joined = excluded.joined, seen = excluded.seen").bind(me.id, id, now()),
+      line(db, id, 0, "", `${me.name} made this lobby`),
+    ]);
+    return party(db, me);
+  },
+
+  async partyinvite(db, me, body) {
+    const id = otherId(body, me);
+    const seat = await mySeat(db, me);
+    if (!(await areFriends(db, me.id, id))) refuse("You can only invite your friends.", 403);
+    if (await db.prepare("SELECT 1 FROM seats WHERE who = ?1 AND lobby = ?2").bind(id, seat.lobby).first()) refuse("They're already here.");
+    await limit(db, me.id, "invite", INVITES_A_DAY, "That's a lot of invites for one day. Try again tomorrow.");
+    // Asking again only counts once the last invite ran out or was turned down.
+    await db.batch([
+      db.prepare("DELETE FROM invites WHERE at < ?1").bind(now() - INVITE_FOR),
+      db.prepare("INSERT OR IGNORE INTO invites VALUES (?1, ?2, ?3, ?4)").bind(id, seat.lobby, me.id, now()),
+    ]);
+    return party(db, me);
+  },
+
+  async partyjoin(db, me, body) {
+    if (!Number.isSafeInteger(body.id)) refuse("That didn't make sense.");
+    await db.batch(tidy(db));
+    const asked = await db.prepare("SELECT 1 FROM invites WHERE whom = ?1 AND lobby = ?2").bind(me.id, body.id).first();
+    const clash = await db
+      .prepare("SELECT 1 FROM seats s JOIN blocks b ON (b.who = ?1 AND b.whom = s.who) OR (b.who = s.who AND b.whom = ?1) WHERE s.lobby = ?2")
+      .bind(me.id, body.id)
+      .first();
+    if (!asked || clash) refuse("That lobby isn't there any more.", 404);
+    const mine = await seatOf(db, me);
+    if (mine?.lobby === body.id) return party(db, me);
+    // The count and the seat go in one step, so two people can't both take the last one.
+    const { results } = await db.prepare("SELECT COUNT(*) AS n FROM seats WHERE lobby = ?1").bind(body.id).all();
+    if (results[0].n >= LOBBY_SEATS) refuse("That lobby is full.", 409);
+    await standUp(db, me);
+    const sat = await db
+      .prepare(
+        `INSERT INTO seats (who, lobby, joined, seen) SELECT ?1, ?2, ?3, ?3
+         WHERE (SELECT COUNT(*) FROM seats WHERE lobby = ?2) < ?4 AND EXISTS (SELECT 1 FROM lobbies WHERE id = ?2)`,
+      )
+      .bind(me.id, body.id, now(), LOBBY_SEATS)
+      .run();
+    if (!sat.meta.changes) refuse("That lobby is full.", 409);
+    await db.batch([db.prepare("DELETE FROM invites WHERE whom = ?1 AND lobby = ?2").bind(me.id, body.id), line(db, body.id, 0, "", `${me.name} joined`)]);
+    return party(db, me);
+  },
+
+  /** Turns an invite down. The person who asked isn't told. */
+  async partyno(db, me, body) {
+    if (!Number.isSafeInteger(body.id)) refuse("That didn't make sense.");
+    await db.prepare("DELETE FROM invites WHERE whom = ?1 AND lobby = ?2").bind(me.id, body.id).run();
+    return party(db, me);
+  },
+
+  async partyleave(db, me) {
+    await standUp(db, me);
+    return party(db, me);
+  },
+
+  async partyready(db, me, body) {
+    await mySeat(db, me);
+    await db.prepare("UPDATE seats SET ready = ?1 WHERE who = ?2").bind(body.on === true ? 1 : 0, me.id).run();
+    return party(db, me, body.after);
+  },
+
+  /** Another game. Everyone says again whether they're ready. */
+  async partygame(db, me, body) {
+    const seat = await mySeat(db, me, true);
+    const game = clean(body.game, 80);
+    if (game !== seat.game) {
+      await db.batch([
+        db.prepare("UPDATE lobbies SET game = ?1 WHERE id = ?2").bind(game, seat.lobby),
+        db.prepare("UPDATE seats SET ready = 0 WHERE lobby = ?1").bind(seat.lobby),
+        line(db, seat.lobby, 0, "", game ? `${me.name} picked ${game}` : `${me.name} cleared the game`),
+      ]);
+    }
+    return party(db, me, body.after);
+  },
+
+  async partystart(db, me, body) {
+    const seat = await mySeat(db, me, true);
+    if (!seat.game) refuse("Pick a game first.");
+    await db.batch([
+      db.prepare("UPDATE lobbies SET starts = starts + 1 WHERE id = ?1").bind(seat.lobby),
+      db.prepare("UPDATE seats SET ready = 0 WHERE lobby = ?1").bind(seat.lobby),
+      line(db, seat.lobby, 0, "", `${me.name} started ${seat.game}`),
+    ]);
+    return party(db, me, body.after);
+  },
+
+  async partysay(db, me, body) {
+    const seat = await mySeat(db, me);
+    const text = clean(typeof body.text === "string" ? body.text.replace(/\s+/g, " ") : "", 300);
+    if (!text) refuse("Type something first.");
+    const { n } = await db.prepare("SELECT COUNT(*) AS n FROM lines WHERE lobby = ?1 AND who = ?2 AND at > ?3").bind(seat.lobby, me.id, now() - 10).first();
+    if (n >= 8) refuse("Slow down a little.", 429);
+    await db.batch([
+      line(db, seat.lobby, me.id, me.name, text),
+      db.prepare(`DELETE FROM lines WHERE lobby = ?1 AND id NOT IN (SELECT id FROM lines WHERE lobby = ?1 ORDER BY id DESC LIMIT ${LINES})`).bind(seat.lobby),
+    ]);
+    return party(db, me, body.after);
+  },
+
+  async partykick(db, me, body) {
+    const id = otherId(body, me);
+    const seat = await mySeat(db, me, true);
+    const them = await db.prepare("SELECT p.name FROM seats s JOIN people p ON p.id = s.who WHERE s.who = ?1 AND s.lobby = ?2").bind(id, seat.lobby).first();
+    if (!them) refuse("They already left.", 404);
+    await db.batch([
+      db.prepare("DELETE FROM seats WHERE who = ?1").bind(id),
+      db.prepare("DELETE FROM invites WHERE whom = ?1 AND lobby = ?2").bind(id, seat.lobby),
+      line(db, seat.lobby, 0, "", `${them.name} was taken out`),
+    ]);
+    return party(db, me, body.after);
   },
 };
 
@@ -495,7 +735,7 @@ async function handle(request, db) {
   if (body === null || typeof body !== "object") refuse("That didn't make sense.");
 
   if (!ready) {
-    await db.batch([...TABLES.map((t) => db.prepare(t)), db.prepare("DELETE FROM joins WHERE day < ?1").bind(today())]);
+    await db.batch([...TABLES.map((t) => db.prepare(t)), db.prepare("DELETE FROM joins WHERE day < ?1").bind(today()), ...tidy(db)]);
     ready = true;
   }
   if (path === "join") return reply(await join(db, request, body));
