@@ -23,7 +23,7 @@ fn minute() {
 fn page() {
     let out = [
         title("Break reminder"),
-        text(`You get a reminder after every ${hours(limit())} of playing. GameDock has to stay open for this.`),
+        text(`You get a reminder after every ${hours(limit())} of playing. OneLobby has to stay open for this.`),
     ];
     if playing() != "" && load("since") != () {
         out.push(text(`You've been playing ${playing()} for ${hours((now() - load("since")) / 60)}.`));

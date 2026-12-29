@@ -1,6 +1,21 @@
 # Patch notes
 
-GameDock shows these under Settings, and once after each update. Newest first.
+OneLobby shows these under Settings, and once after each update. Newest first.
+
+## 0.12.0
+- GameDock is now called OneLobby. It's the same app, with your games, mods, friends and settings right where you left them.
+- Your desktop and Start menu shortcuts get the new name by themselves. If you pinned it to the taskbar, the pin still works.
+
+## 0.11.1
+- GameDock finds fan clients that were on your PC before GameDock was, and shows them with a Play button.
+- For clients you download from their makers' page, GameDock notices when the file is in your Downloads folder and offers to set it up.
+- Press I already have it to show GameDock where a client is.
+
+## 0.11.0
+- Look after your fan clients in one place: install, update, play and remove them from GameDock.
+- GameDock tells you when a client it installed has a newer version. Update them all with one press.
+- CoD2x, CoDUO+, KYBER and T6SP-Mod now install from GameDock too.
+- When a client replaces one of your game's files, GameDock keeps the original and puts it back when you remove the client.
 
 ## 0.10.2
 - Three more fan clients: S2x for Call of Duty: WWII, Kronos for Black Ops 7, and T6SP-Mod for the Black Ops II campaign.

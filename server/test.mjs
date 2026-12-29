@@ -76,7 +76,7 @@ for (const join of ["4242 -exec", '42"42', "123", "12345678901234567", 424242, n
   assert.equal(friendOf(await call("sync", {}, bo.key), "Ann").join, "", JSON.stringify(join));
 }
 
-// No game, no code. An older GameDock that sends no code clears it too.
+// No game, no code. An older OneLobby that sends no code clears it too.
 await call("sync", { playing: "My Game", join: "424242" }, ann.key);
 await call("sync", { playing: "", join: "424242" }, ann.key);
 assert.equal(friendOf(await call("sync", {}, bo.key), "Ann").join, "");

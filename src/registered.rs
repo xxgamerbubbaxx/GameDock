@@ -1,4 +1,4 @@
-//! Games that tell GameDock about themselves.
+//! Games that tell OneLobby about themselves.
 //!
 //! A game that no store knows can put itself in the library, with its own pictures, by writing
 //! a few values under HKEY_CURRENT_USER\Software\GameDock\Games\<its name>. It may also say
@@ -45,7 +45,7 @@ pub fn entry(key: &str, value: impl Fn(&str) -> Option<String>) -> Option<Entry>
     })
 }
 
-/// "C:\Games\x", not a network place and not a path that depends on where GameDock runs.
+/// "C:\Games\x", not a network place and not a path that depends on where OneLobby runs.
 fn full_path(p: &str) -> bool {
     let b = p.as_bytes();
     b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' && !p.split('\\').any(|part| part == "..")

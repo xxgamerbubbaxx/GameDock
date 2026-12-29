@@ -1,6 +1,6 @@
 [package]
 name = "gamedock"
-version = "0.10.2"
+version = "0.12.0"
 edition = "2024"
 description = "A Windows game launcher with mods from trusted sites"
 

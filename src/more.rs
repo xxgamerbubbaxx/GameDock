@@ -1,4 +1,4 @@
-//! Collections, screenshots, the page for freeing up space, and GameDock's own store.
+//! Collections, screenshots, the page for freeing up space, and OneLobby's own store.
 
 use super::*;
 use crate::gallery::{self, Places, Shot};
@@ -7,7 +7,7 @@ use crate::shop::{self, Got, Item};
 pub const MOST_GROUPS: usize = 30;
 const LONG_AGO: u64 = 182 * 86_400;
 
-/// What these pages remember while GameDock is open.
+/// What these pages remember while OneLobby is open.
 #[derive(Default)]
 pub struct Kept {
     pub shots: Option<Vec<Shot>>,
@@ -76,7 +76,7 @@ enum Way {
     Epic,
     Windows,
     Store(String),
-    /// GameDock doesn't know how it got there, so it only shows the folder.
+    /// OneLobby doesn't know how it got there, so it only shows the folder.
     Folder(PathBuf),
 }
 
@@ -136,7 +136,7 @@ impl App {
                         self.dialog = Some(Dialog::DropItem { id: item, name: g.name });
                         return;
                     }
-                    Some(Way::Folder(dir)) => (open(&dir.display().to_string(), "", None), format!("You added {} yourself, so GameDock doesn't know how to uninstall it. This is its folder.", g.name)),
+                    Some(Way::Folder(dir)) => (open(&dir.display().to_string(), "", None), format!("You added {} yourself, so OneLobby doesn't know how to uninstall it. This is its folder.", g.name)),
                     None => return,
                 };
                 match result {
@@ -211,7 +211,7 @@ impl App {
                 });
             }
             Act::Buy(name, url) => match open(&url, "", None) {
-                Ok(()) => self.say(ctx, format!("The page for {name} is open in your browser. You buy it there, and GameDock never sees your payment details."), GOOD),
+                Ok(()) => self.say(ctx, format!("The page for {name} is open in your browser. You buy it there, and OneLobby never sees your payment details."), GOOD),
                 Err(e) => self.say(ctx, format!("Couldn't open the page. {e}"), BAD),
             },
             Act::DropItem(id) => {
@@ -346,7 +346,7 @@ impl App {
         let mut list: Vec<Game> = self.games.iter().filter(|g| g.size > 0).cloned().collect();
         let old = |g: &Game| g.last_played > 0 && now().saturating_sub(g.last_played) > LONG_AGO;
         if self.more.by_age {
-            // Games GameDock never saw anyone play come after the ones left alone for long.
+            // Games OneLobby never saw anyone play come after the ones left alone for long.
             list.sort_by_key(|g| (g.last_played == 0, g.last_played, std::cmp::Reverse(g.size)));
         } else {
             list.sort_by_key(|g| std::cmp::Reverse(g.size));
@@ -376,7 +376,7 @@ impl App {
                 }
             });
             if list.is_empty() {
-                ui.label(RichText::new(if self.scanning { "Looking for your games" } else { "GameDock doesn't know how big any of your games are." }).color(dim_color()));
+                ui.label(RichText::new(if self.scanning { "Looking for your games" } else { "OneLobby doesn't know how big any of your games are." }).color(dim_color()));
             }
             let top = list.iter().map(|g| g.size).max().unwrap_or(1) as f32;
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -540,7 +540,7 @@ impl App {
         }
     }
 
-    // ------------------------------------------------------------ GameDock's own store
+    // ------------------------------------------------------------ OneLobby's own store
 
     pub(super) fn shop_page(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
         let old = |s: &(u64, Result<Vec<Item>, String>)| now() > s.0 + if s.1.is_ok() { 5 * 60 } else { 60 };
@@ -550,11 +550,11 @@ impl App {
         }
         ScrollArea::vertical().id_salt("shop").auto_shrink(false).show(ui, |ui| {
             ui.set_max_width(ui.available_width() - 4.0);
-            ui.label(RichText::new("GameDock store").font(title(26.0)));
+            ui.label(RichText::new("OneLobby store").font(title(26.0)));
             if self.off_note(ui, "shop") {
                 return;
             }
-            ui.add(Label::new(RichText::new("Games picked by the maker of GameDock. Free ones go straight into your library. Games that cost money are sold on their own site.").color(dim_color())).wrap());
+            ui.add(Label::new(RichText::new("Games picked by the maker of OneLobby. Free ones go straight into your library. Games that cost money are sold on their own site.").color(dim_color())).wrap());
             ui.horizontal(|ui| {
                 if self.more.shop_busy {
                     ui.add(Spinner::new().size(20.0).color(accent_color()));
@@ -616,7 +616,7 @@ impl App {
             facts.push(if i.size < 1_073_741_824 { format!("{} MB", i.size.div_ceil(1_048_576)) } else { size_text(i.size) });
         }
         if !i.code.is_empty() {
-            facts.push("made in GameDock".into());
+            facts.push("made in OneLobby".into());
         }
         let line = clipped(ui.painter(), &facts.join("  ·  "), body(12.0), dim_color(), room, 1);
         ui.painter().galley(pos2(x, spot.bottom() + 30.0), line, dim_color());
@@ -699,7 +699,7 @@ mod tests {
         assert_eq!(way_out(&g("xbox:1", "Xbox"), &none), Some(Way::Windows));
         assert_eq!(way_out(&g("manual:1", "Added by you"), &none), Some(Way::Folder(std::env::temp_dir())));
         let got = HashMap::from([("x".to_string(), Got { program: r"C:\D\games\x\g.exe".into(), ..Default::default() }), ("made".into(), Got::default())]);
-        assert_eq!(way_out(&g("manual:1", "GameDock store"), &got), Some(Way::Store("x".into())));
+        assert_eq!(way_out(&g("manual:1", "OneLobby store"), &got), Some(Way::Store("x".into())));
         assert_eq!(way_out(&Game { launch: String::new(), store: "Epic Games".into(), ..Default::default() }, &got), Some(Way::Epic));
         assert_eq!(web_name("https://www.someone.itch.io/game?x=1"), "someone.itch.io");
     }

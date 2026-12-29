@@ -1,4 +1,4 @@
-# Make a GameDock plugin
+# Make an OneLobby plugin
 
 A plugin is a folder with two files, packed as a `.zip`. People add it under **Plugins > Add a plugin**.
 
@@ -17,7 +17,7 @@ fn page() {
 fn click(action) { say("Hi!"); }
 ```
 
-## Functions GameDock calls
+## Functions OneLobby calls
 
 | Function | When |
 |---|---|

@@ -1,4 +1,4 @@
-//! The page where GameDock's maker adds games to the store. Only GameDock Dev has it.
+//! The page where OneLobby's maker adds games to the store. Only OneLobby Dev has it.
 //!
 //! A game's file goes to the release called "games" on GitHub first, and the list that everyone
 //! reads changes last, so nobody is ever offered something that isn't there.
@@ -154,7 +154,7 @@ impl Stock {
                 ui.add(Label::new(RichText::new(text).color(dim_color())).wrap());
             };
             ui.label(RichText::new("Your store").font(title(26.0)));
-            say(ui, "Games you add show up in the GameDock store for everyone, right away and without an update.");
+            say(ui, "Games you add show up in the OneLobby store for everyone, right away and without an update.");
             if let Some(busy) = &now.busy {
                 ui.horizontal(|ui| {
                     ui.add(Spinner::new().size(20.0).color(accent_color()));
@@ -231,7 +231,7 @@ impl Stock {
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.label(RichText::new(&i.name).font(bold(14.5)));
-                                let about = if !i.buy.is_empty() { format!("{} on {}", i.price, more::web_name(&i.buy)) } else if !i.code.is_empty() { "Free, made in GameDock".into() } else { format!("Free, {}", size_text(i.size)) };
+                                let about = if !i.buy.is_empty() { format!("{} on {}", i.price, more::web_name(&i.buy)) } else if !i.code.is_empty() { "Free, made in OneLobby".into() } else { format!("Free, {}", size_text(i.size)) };
                                 ui.add(Label::new(RichText::new(about).color(dim_color())).truncate());
                             });
                         });
@@ -248,7 +248,7 @@ impl Stock {
         ui.label(RichText::new(match &f.old { Some(o) => format!("Change {}", o.name), None => "Add a game".into() }).font(title(20.0)));
         if f.old.is_none() {
             ui.horizontal(|ui| {
-                if let Some(h) = choice(ui, f.how, &[(How::File, "Free download"), (How::Sold, "For sale"), (How::Made, "Made in GameDock")]) {
+                if let Some(h) = choice(ui, f.how, &[(How::File, "Free download"), (How::Sold, "For sale"), (How::Made, "Made in OneLobby")]) {
                     f.how = h;
                 }
             });
@@ -290,7 +290,7 @@ impl Stock {
             How::Sold => {
                 field(ui, icon::SHOP, "stock-price", &mut f.price, "Price, like $4.99", wide, 20);
                 field(ui, icon::OPEN, "stock-buy", &mut f.buy, "Link to where people buy it, like https://you.itch.io/your-game", wide, 300);
-                ui.add(Label::new(RichText::new("Put the game up for sale on itch.io or Steam first. They take the payment, give people the download and pay you. GameDock sends people there.").color(dim_color()).font(body(12.5))).wrap());
+                ui.add(Label::new(RichText::new("Put the game up for sale on itch.io or Steam first. They take the payment, give people the download and pay you. OneLobby sends people there.").color(dim_color()).font(body(12.5))).wrap());
             }
         }
         ui.horizontal(|ui| {
@@ -414,16 +414,16 @@ fn read(net: &ureq::Agent, api: &str, key: Option<&str>) -> Result<Listed, Strin
     }
 }
 
-/// The release that holds all games. One for all of them, because older versions of GameDock only
+/// The release that holds all games. One for all of them, because older versions of OneLobby only
 /// look at the newest ten releases for updates.
 fn shelf(net: &ureq::Agent, api: &str, key: &str) -> Result<Value, String> {
     let (status, v) = ask(net, Some(key), &format!("{api}/releases/tags/{TAG}"), None)?;
     match status {
         200 => Ok(v),
         404 => {
-            let about = "The games in GameDock's own store. Get them inside GameDock, under GameDock store.";
-            // Never the main download, and GameDock's updater skips it because it isn't a version.
-            let new = json!({ "tag_name": TAG, "name": "Games in the GameDock store", "body": about, "prerelease": true, "make_latest": "false" });
+            let about = "The games in OneLobby's own store. Get them inside OneLobby, under OneLobby store.";
+            // Never the main download, and OneLobby's updater skips it because it isn't a version.
+            let new = json!({ "tag_name": TAG, "name": "Games in the OneLobby store", "body": about, "prerelease": true, "make_latest": "false" });
             let (status, v) = ask(net, Some(key), &format!("{api}/releases"), Some(("POST", new)))?;
             if status == 201 { Ok(v) } else { Err(person_says_no(status, &v)) }
         }

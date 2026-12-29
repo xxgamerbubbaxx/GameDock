@@ -51,7 +51,7 @@ pub fn find(g: &Game) -> Result<Settings, String> {
     }
     match g.dir.as_deref().and_then(unreal) {
         Some(file) => Ok(Settings { format: Format::Unreal, file }),
-        None => Err("Presets aren't available for this game yet. Every game saves its graphics differently, and GameDock only changes files it understands.".into()),
+        None => Err("Presets aren't available for this game yet. Every game saves its graphics differently, and OneLobby only changes files it understands.".into()),
     }
 }
 

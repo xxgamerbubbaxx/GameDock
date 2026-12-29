@@ -1,10 +1,10 @@
-// GameDock's friends server. Runs as a Cloudflare Worker with a D1 database bound as DB.
+// OneLobby's friends server. Runs as a Cloudflare Worker with a D1 database bound as DB.
 //
 // It knows a display name, a friend code, who is friends with whom, and what someone is playing
-// right now. There are no emails or passwords: each copy of GameDock holds a random key, and
+// right now. There are no emails or passwords: each copy of OneLobby holds a random key, and
 // only a fingerprint of that key is stored here.
 //
-// A game that hosts for friends can hand GameDock a short join code. It is kept only while that
+// A game that hosts for friends can hand OneLobby a short join code. It is kept only while that
 // person is playing, and only their accepted friends get it.
 //
 // People who want the same friends and settings on every PC can make an account. That adds a few
@@ -64,7 +64,7 @@ const refuse = (text, status = 400) => {
   throw new Refused(status, text);
 };
 
-/** People whose access GameDock's maker took away. GameDock Dev keeps the list on GitHub. */
+/** People whose access OneLobby's maker took away. OneLobby Dev keeps the list on GitHub. */
 let revoked = { at: 0, ids: new Set() };
 async function isRevoked(id) {
   if (now() - revoked.at >= LOOK_EVERY) {
@@ -80,7 +80,7 @@ async function isRevoked(id) {
   return revoked.ids.has(id);
 }
 async function mustBeWelcome(me) {
-  if (me && (await isRevoked(me.id))) refuse("GameDock's maker turned off your access to Friends.", 403);
+  if (me && (await isRevoked(me.id))) refuse("OneLobby's maker turned off your access to Friends.", 403);
 }
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -348,7 +348,7 @@ const actions = {
   /** The app checking in. Also records what is being played. */
   async sync(db, me, body) {
     const playing = me.hidden ? "" : clean(body.playing, 80);
-    // Letters and digits only: friends' copies of GameDock put it on a command line.
+    // Letters and digits only: friends' copies of OneLobby put it on a command line.
     const join = playing && typeof body.join === "string" && /^[0-9A-Za-z]{4,16}$/.test(body.join) ? body.join : "";
     await db.batch([
       db.prepare("UPDATE people SET seen = ?1, playing = ?2 WHERE id = ?3").bind(now(), playing, me.id),
@@ -406,7 +406,7 @@ const actions = {
     return { people: results.filter((p) => !revoked.ids.has(p.id)) };
   },
 
-  /** The name behind a friend code, for GameDock Dev. */
+  /** The name behind a friend code, for OneLobby Dev. */
   async who(db, me, body, request) {
     await limit(db, request, "find", FINDS_A_DAY, "That's a lot of searching for one day. Try again tomorrow.");
     const them = await db.prepare("SELECT id, name FROM people WHERE code = ?1").bind(typed(body.code)).first();
@@ -482,7 +482,7 @@ const actions = {
 
 async function handle(request, db) {
   const path = new URL(request.url).pathname.slice(1);
-  if (request.method === "GET" && path === "") return reply({ ok: "GameDock's friends server is running." });
+  if (request.method === "GET" && path === "") return reply({ ok: "OneLobby's friends server is running." });
   if (request.method !== "POST") refuse("Not found.", 404);
   const text = await request.text();
   if (text.length > (path === "settings" ? MAX_SETTINGS + 2000 : 2000)) refuse("That's too long.", 413);
@@ -504,7 +504,7 @@ async function handle(request, db) {
   const forAccount = Object.hasOwn(accountActions, path);
   if (!forAccount && !Object.hasOwn(actions, path)) refuse("Not found.", 404);
   const here = await whose(db, request);
-  if (forAccount ? !here.account : !here.me && !here.account) refuse("The friends server doesn't know this copy of GameDock.", 401);
+  if (forAccount ? !here.account : !here.me && !here.account) refuse("The friends server doesn't know this copy of OneLobby.", 401);
   if (forAccount) return reply(await accountActions[path](db, here, body));
   // Signed in, but friends was never turned on or was turned off on another PC.
   if (!here.me) refuse("Friends is off for this account.", 409);

@@ -63,7 +63,7 @@ enum View {
     Shots,
     /// Which games to uninstall when a drive is full.
     Space,
-    /// Games from GameDock's maker.
+    /// Games from OneLobby's maker.
     Shop,
     /// Fan-made clients for older shooters.
     Clients,
@@ -82,7 +82,7 @@ enum Filter {
     All,
     Favorites,
     Hidden,
-    /// Has mods installed by GameDock.
+    /// Has mods installed by OneLobby.
     Modded,
     Unplayed,
     Store(String),
@@ -150,10 +150,15 @@ enum Dialog {
     Group { old: Option<String>, name: String, games: Vec<String>, sure: bool },
     /// A screenshot. `game` is set when it was opened from that game's page.
     Shot { file: PathBuf, game: Option<String> },
-    /// Takes a game from GameDock's store off this PC.
+    /// Takes a game from OneLobby's store off this PC.
     DropItem { id: String, name: String },
     /// Asks before a fan-made client is downloaded.
     Client(&'static str),
+    /// Everything that can be done with one that is set up.
+    ManageClient(&'static str),
+    DropClient(&'static str),
+    /// A client someone just downloaded.
+    Arrived(&'static str, PathBuf),
     /// Shown once after an update.
     WhatsNew,
 }
@@ -213,8 +218,12 @@ enum Msg {
     Shop(Result<Vec<ShopItem>, String>),
     GotItem(Box<ShopItem>, Result<ManualGame, String>),
     Clients(crate::clients::Status),
-    /// Where its program is, and whether the antivirus check was skipped.
-    ClientReady(&'static str, Result<(PathBuf, bool), String>),
+    ClientReady(&'static str, Result<crate::clients::Done, String>),
+    ClientsUpdated(Vec<(&'static str, Result<crate::clients::Done, String>)>),
+    Hunted(crate::hunt::Places),
+    PickedClient(&'static str, Option<PathBuf>),
+    Arrived(&'static str, PathBuf),
+    Taken(&'static str, Result<crate::hunt::Taken, String>),
     ClientOpened(&'static str, Result<(), String>),
     Finished(Result<String, String>),
 }
@@ -299,7 +308,7 @@ enum Act {
     Grab(String, catalog::Mod),
     /// Mods without a login, or the big site that needs one.
     Open(bool),
-    /// Joins a GameDock account with a code, or makes one without.
+    /// Joins an OneLobby account with a code, or makes one without.
     Enter(Option<String>),
     NewCode(&'static str),
     SignOut,
@@ -324,6 +333,18 @@ enum Act {
     LoadClients,
     SetUpClient(&'static str),
     PlayClient(&'static str),
+    UpdateClients(Vec<&'static str>),
+    RemoveClient(&'static str),
+    /// Shows where a client's program is.
+    ClientFolder(&'static str),
+    /// Looks through this PC for clients that are on it already.
+    Hunt,
+    /// Lets someone point to a client.
+    PickClient(&'static str),
+    ForgetPick(&'static str),
+    /// Opens the makers' page and waits for the download.
+    Await(&'static str),
+    TakeClient(&'static str, PathBuf),
     ClientSite(&'static str),
 }
 
@@ -358,7 +379,7 @@ pub struct App {
     shots: shots::Script,
     update: Option<Update>,
     checking: bool,
-    /// When GameDock last looked for a newer version by itself.
+    /// When OneLobby last looked for a newer version by itself.
     looked: f64,
     /// Held while open. Let go before starting the new version, which needs it.
     lock: Option<std::fs::File>,
@@ -399,7 +420,7 @@ pub struct App {
     address: String,
     /// News per game with the time it arrived. None while it is on its way.
     news: HashMap<String, Option<(u64, News)>>,
-    /// Extra mod sites found for a game. Asked once each time GameDock runs.
+    /// Extra mod sites found for a game. Asked once each time OneLobby runs.
     sites: HashMap<String, Vec<(String, String)>>,
     /// Free games with the time they were looked up, and whether they are being looked up.
     free: Option<(u64, free::List)>,
@@ -564,7 +585,7 @@ impl App {
             caught: Default::default(),
         };
         if updater::just_updated() && app.toast.is_none() {
-            app.say(&cc.egui_ctx, format!("GameDock is now version {}.", updater::current()), GOOD);
+            app.say(&cc.egui_ctx, format!("OneLobby is now version {}.", updater::current()), GOOD);
         }
         let (tell, wake) = (app.send.clone(), cc.egui_ctx.clone());
         friends::clock(app.timed.clone(), move |id| {
@@ -583,7 +604,7 @@ impl App {
             }
             app.change(&cc.egui_ctx, |s| s.seen_version = version.into());
         }
-        // Games added before GameDock could recognise them, or while offline.
+        // Games added before OneLobby could recognise them, or while offline.
         for m in app.saved.manual.iter().filter(|m| !m.checked) {
             app.inspect(&cc.egui_ctx, m.path.clone(), false);
         }
@@ -671,7 +692,7 @@ impl App {
         });
     }
 
-    /// `site` is set when GameDock downloaded the file itself. It then also deletes it afterwards.
+    /// `site` is set when OneLobby downloaded the file itself. It then also deletes it afterwards.
     fn check_mod(&mut self, ctx: &Context, game: String, file: PathBuf, site: Option<Origin>) {
         let ours = site.is_some();
         let download = file.parent().filter(|_| ours).map(|d| Staging(d.to_path_buf()));
@@ -695,7 +716,7 @@ impl App {
         let Some(g) = self.game(&game) else { return };
         let (Some(target), Some(home)) = (catalog::profile(g).target, g.dir.clone()) else { return };
         let Some(loader) = catalog::minecraft_loader(&home) else {
-            return self.say(ctx, "Install a mod loader such as Fabric first, and start Minecraft with it once. Then GameDock knows which version you need.", BAD);
+            return self.say(ctx, "Install a mod loader such as Fabric first, and start Minecraft with it once. Then OneLobby knows which version you need.", BAD);
         };
         let have: Vec<String> = self.saved.mods.iter().filter(|m| m.game_id == game && !m.project.is_empty() && Some(&m.id) != old.as_ref()).map(|m| m.project.clone()).collect();
         let (keep, folder) = (self.keep_saves(&game), self.mod_folder(&game));
@@ -826,8 +847,8 @@ impl App {
                 self.say(ctx, "That button is for other mod managers. Press Manual download instead.", accent_color());
             }
             web::Event::Blocked(what, Some(url)) => self.outside = Some((what, url)),
-            web::Event::Blocked(what, None) => self.say(ctx, format!("GameDock doesn't open {what} links."), dim_color()),
-            web::Event::Refused(what) => self.say(ctx, format!("GameDock stopped a download from {what}, because it isn't sent securely."), BAD),
+            web::Event::Blocked(what, None) => self.say(ctx, format!("OneLobby doesn't open {what} links."), dim_color()),
+            web::Event::Refused(what) => self.say(ctx, format!("OneLobby stopped a download from {what}, because it isn't sent securely."), BAD),
             web::Event::Started { url, progress } => self.downloading.push((url, progress)),
             web::Event::Fetch { url, name, from } => {
                 let progress = Progress::new(&name);
@@ -851,7 +872,7 @@ impl App {
                         let asked = *v == View::Web(None);
                         drop(file.parent().map(|d| Staging(d.to_path_buf())));
                         if asked {
-                            self.say(ctx, "Open this site from a game's page, so GameDock knows which game the mod is for.", BAD);
+                            self.say(ctx, "Open this site from a game's page, so OneLobby knows which game the mod is for.", BAD);
                         }
                     }
                 }
@@ -943,7 +964,7 @@ impl App {
                     self.lock = None;
                     match open(&exe.display().to_string(), "", exe.parent()) {
                         Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
-                        Err(_) => self.say(ctx, "GameDock is updated. Close it and open it again to use the new version.", GOOD),
+                        Err(_) => self.say(ctx, "OneLobby is updated. Close it and open it again to use the new version.", GOOD),
                     }
                 }
                 Msg::Updated(Err(e)) => {
@@ -1057,7 +1078,7 @@ impl App {
                     self.news.retain(|_, n| n.is_some());
                     (self.free_busy, self.more.shots_busy, self.more.shop_busy) = (false, false, false);
                     self.progress = None;
-                    self.say(ctx, "Something went wrong inside GameDock. Please try that again.", BAD);
+                    self.say(ctx, "Something went wrong inside OneLobby. Please try that again.", BAD);
                 }
                 Msg::PickedGame(None) | Msg::PickedMod(_, None) => self.picking = false,
                 Msg::PickedGame(Some(path)) => {
@@ -1155,6 +1176,11 @@ impl App {
                 Msg::GotItem(item, result) => self.got_item(ctx, *item, result),
                 Msg::Clients(status) => (self.fans.status, self.fans.busy) = (Some((now(), status)), false),
                 Msg::ClientReady(id, result) => self.client_ready(ctx, id, result),
+                Msg::Hunted(found) => self.hunted(ctx, found),
+                Msg::PickedClient(id, file) => self.picked_client(ctx, id, file),
+                Msg::Arrived(id, file) => self.client_arrived(id, file),
+                Msg::Taken(id, result) => self.client_taken(ctx, id, result),
+                Msg::ClientsUpdated(list) => self.clients_updated(ctx, list),
                 Msg::ClientOpened(name, Err(e)) => self.say(ctx, format!("Couldn't start {name}. {e}"), BAD),
                 Msg::ClientOpened(_, Ok(())) => {}
                 Msg::Finished(result) => {
@@ -1444,7 +1470,8 @@ impl App {
             }
             Act::InGroup(..) | Act::KeepGroup { .. } | Act::DropGroup(_) | Act::Uninstall(_) | Act::FindShots | Act::PickShots | Act::DropShots(_) | Act::CopyShot(_)
             | Act::ShotAsPhoto(_) | Act::ShowFile(_) | Act::LoadShop | Act::GetItem(_) | Act::Buy(..) | Act::DropItem(_) => self.more_act(ctx, act),
-            Act::LoadClients | Act::SetUpClient(_) | Act::PlayClient(_) | Act::ClientSite(_) => self.fans_act(ctx, act),
+            Act::LoadClients | Act::SetUpClient(_) | Act::PlayClient(_) | Act::ClientSite(_) | Act::UpdateClients(_) | Act::RemoveClient(_) | Act::ClientFolder(_)
+            | Act::Hunt | Act::PickClient(_) | Act::ForgetPick(_) | Act::Await(_) | Act::TakeClient(..) => self.fans_act(ctx, act),
             Act::Close => {
                 self.pictures.forget("bigshot:");
                 self.dialog = None;
@@ -1499,7 +1526,7 @@ impl App {
                     Some(project) => self.quick(ctx, game, project.to_string(), Some(id)),
                     None => {
                         self.act(ctx, Act::Link(n.url));
-                        self.say(ctx, "Download the newest file here. GameDock then swaps it with the version you have.", GOOD);
+                        self.say(ctx, "Download the newest file here. OneLobby then swaps it with the version you have.", GOOD);
                     }
                 }
             }
@@ -1552,7 +1579,7 @@ impl App {
                 let ask = if let Ask::Join(name, _) = ask { Ask::Join(name, self.saved.account.as_ref().map(|a| a.key.clone())) } else { ask };
                 if self.ask.send(ask).is_err() {
                     self.friends_busy = false;
-                    self.say(ctx, "Friends stopped working. Close GameDock and open it again.", BAD);
+                    self.say(ctx, "Friends stopped working. Close OneLobby and open it again.", BAD);
                 }
             }
             Act::Findable(on) => {
@@ -1767,7 +1794,7 @@ impl App {
                 });
             }
             Act::SetUp => {
-                self.busy = Some("Installing GameDock".into());
+                self.busy = Some("Installing OneLobby".into());
                 // The installed copy then takes over, the same way as after an update.
                 self.background(ctx, || Msg::Updated(setup::install(true, true)));
             }
@@ -1804,8 +1831,8 @@ impl App {
             Act::Update => {
                 self.dialog = None;
                 let Some(update) = self.update.clone() else { return };
-                self.busy = Some(format!("Downloading GameDock {}", update.version));
-                let progress = Progress::new("GameDock");
+                self.busy = Some(format!("Downloading OneLobby {}", update.version));
+                let progress = Progress::new("OneLobby");
                 self.progress = Some(progress.clone());
                 self.background(ctx, move || Msg::Updated(updater::install(&update, &progress)));
             }
@@ -1934,7 +1961,7 @@ impl App {
             row(ui, icon::PERSON, "People's access", self.view == View::People, Act::Show(View::People));
         }
         row(ui, icon::GAME, "Make a game", self.view == View::Maker, Act::Show(View::Maker));
-        row(ui, icon::SHOP, "GameDock store", self.view == View::Shop, Act::Show(View::Shop));
+        row(ui, icon::SHOP, "OneLobby store", self.view == View::Shop, Act::Show(View::Shop));
         row(ui, icon::FRIENDS, "Fan clients", self.view == View::Clients, Act::Show(View::Clients));
         row(ui, icon::GIFT, "Free games", self.view == View::Free, Act::Show(View::Free));
         row(ui, icon::CAMERA, "Screenshots", self.view == View::Shots, Act::Show(View::Shots));
@@ -1946,7 +1973,7 @@ impl App {
         }
     }
 
-    /// Tabs, search and GameDock's own footprint.
+    /// Tabs, search and OneLobby's own footprint.
     fn top_bar(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
@@ -1986,7 +2013,7 @@ impl App {
                     let (rect, resp) = ui.allocate_exact_size(vec2(text.size().x + 20.0, 26.0), Sense::hover());
                     ui.painter().rect(rect, 5.0, GOOD.gamma_multiply(0.12), Stroke::new(1.0, GOOD.gamma_multiply(0.45)), StrokeKind::Inside);
                     ui.painter().galley(rect.center() - text.size() / 2.0, text, GOOD);
-                    resp.on_hover_text("What GameDock itself is using right now");
+                    resp.on_hover_text("What OneLobby itself is using right now");
                     ui.add_space(8.0);
                 }
                 let room = (ui.available_width() - 8.0).clamp(110.0, 320.0);
@@ -2197,7 +2224,7 @@ impl App {
                 if button(&mut child, icon::GIFT, "Get it free", Kind::Primary).clicked() {
                     acts.push(Act::GetFree(get.clone()));
                 }
-                if let Some(page) = get.page() && button(&mut child, icon::SHOW, "", Kind::Plain).on_hover_text("Look at its store page here in GameDock").clicked() {
+                if let Some(page) = get.page() && button(&mut child, icon::SHOW, "", Kind::Plain).on_hover_text("Look at its store page here in OneLobby").clicked() {
                     acts.push(Act::Link(page));
                 }
             }
@@ -2434,13 +2461,13 @@ impl App {
                 }
             });
             if !self.installed {
-                line(ui, "Install GameDock", "Puts it in its own folder with a desktop shortcut and a place in the Start menu. Everything you've set up stays.", &mut |ui| {
+                line(ui, "Install OneLobby", "Puts it in its own folder with a desktop shortcut and a place in the Start menu. Everything you've set up stays.", &mut |ui| {
                     if button(ui, icon::DOWNLOAD, "Install", Kind::Primary).clicked() {
                         acts.push(Act::SetUp);
                     }
                 });
             } else if !setup::has_desktop_link() {
-                line(ui, "Desktop shortcut", "Opens GameDock from your desktop.", &mut |ui| {
+                line(ui, "Desktop shortcut", "Opens OneLobby from your desktop.", &mut |ui| {
                     if button(ui, icon::ADD, "Add", Kind::Plain).clicked() {
                         acts.push(Act::DesktopLink);
                     }
@@ -2452,7 +2479,7 @@ impl App {
             let seen = self.circle.as_ref().map_or(on && self.saved.find == Some(true), |c| c.find);
             let about = match (on, seen) {
                 (false, _) => "Nobody can find you while Friends is off.",
-                (true, true) => "Anyone on GameDock can look you up and send you a friend request. They see your GameDock name and nothing else.",
+                (true, true) => "Anyone on OneLobby can look you up and send you a friend request. They see your OneLobby name and nothing else.",
                 (true, false) => "You don't show up when people search. They can only add you with your code.",
             };
             line(ui, "Let people find me", about, &mut |ui| {
@@ -2465,7 +2492,7 @@ impl App {
                 }
             });
             if let Some(c) = &self.circle {
-                line(ui, "Show when I'm online", "Your friends see that GameDock is open and which game you're playing. Games you hide in your library are never shown.", &mut |ui| {
+                line(ui, "Show when I'm online", "Your friends see that OneLobby is open and which game you're playing. Games you hide in your library are never shown.", &mut |ui| {
                     if ui.add_enabled_ui(!self.friends_busy, |ui| switch(ui, !c.hidden, "Show when I'm online")).inner {
                         let said = if c.hidden { "Friends can see you again." } else { "Friends now see you as offline." };
                         acts.push(Act::Friends(Ask::Do { path: "hide", body: serde_json::json!({ "on": !c.hidden }), said: said.into() }));
@@ -2489,34 +2516,34 @@ impl App {
                     acts.push(Act::Rescan);
                 }
             });
-            line(ui, "Block ads", "Removes most ads from the sites that open inside GameDock, but not from Nexus Mods, which halves your download speed without them. Turn it off if a site doesn't work, or to support it.", &mut |ui| {
+            line(ui, "Block ads", "Removes most ads from the sites that open inside OneLobby, but not from Nexus Mods, which halves your download speed without them. Turn it off if a site doesn't work, or to support it.", &mut |ui| {
                 if switch(ui, !self.saved.show_ads, "Block ads") {
                     acts.push(Act::ShowAds(!self.saved.show_ads));
                 }
             });
-            line(ui, "Back up saves", "Copies your saves before GameDock installs a mod. Find the copies on each game's Saves tab.", &mut |ui| {
+            line(ui, "Back up saves", "Copies your saves before OneLobby installs a mod. Find the copies on each game's Saves tab.", &mut |ui| {
                 if switch(ui, !self.saved.no_save_backup, "Back up saves") {
                     acts.push(Act::SaveBackups(self.saved.no_save_backup));
                 }
             });
             let mine = self.saved.account.is_some();
             let about = if mine { "On. Your friends, favorites, hidden games, theme and plugins are the same on every PC you add." } else { "Off. Set it up to have the same friends, favorites and theme on all your PCs. No email or password." };
-            line(ui, "GameDock account", about, &mut |ui| {
+            line(ui, "OneLobby account", about, &mut |ui| {
                 if button(ui, icon::PERSON, if mine { "Manage" } else { "Set up" }, Kind::Plain).clicked() {
                     acts.push(Act::Ask(Dialog::Account));
                 }
             });
-            line(ui, "Startup animation", "Plays for a moment when GameDock opens. Click to skip it.", &mut |ui| {
+            line(ui, "Startup animation", "Plays for a moment when OneLobby opens. Click to skip it.", &mut |ui| {
                 if switch(ui, !self.saved.no_intro, "Startup animation") {
                     acts.push(Act::Intro(self.saved.no_intro));
                 }
             });
-            line(ui, "Mod sites", "Signs you out of Nexus Mods and the other sites inside GameDock, and clears their cookies.", &mut |ui| {
+            line(ui, "Mod sites", "Signs you out of Nexus Mods and the other sites inside OneLobby, and clears their cookies.", &mut |ui| {
                 if button(ui, icon::DELETE, "Sign out", Kind::Plain).clicked() {
                     acts.push(Act::ForgetSites);
                 }
             });
-            line(ui, "GameDock's folder", "Holds your settings and the original files that mods replaced. Remove your mods before deleting it.", &mut |ui| {
+            line(ui, "OneLobby's folder", "Holds your settings and the original files that mods replaced. Remove your mods before deleting it.", &mut |ui| {
                 if button(ui, icon::FOLDER, "Open", Kind::Plain).clicked() {
                     acts.push(Act::Folder(self.data.clone()));
                 }
@@ -2556,7 +2583,7 @@ impl App {
                     _ if !want.is_empty() => "No games match that search.",
                     _ if self.filter == Filter::Favorites => "No favorites yet. Open a game and press the star.",
                     _ if self.filter == Filter::Hidden => "Nothing is hidden.",
-                    _ if self.filter == Filter::Modded => "No game has mods from GameDock yet. Open a game to browse its mods.",
+                    _ if self.filter == Filter::Modded => "No game has mods from OneLobby yet. Open a game to browse its mods.",
                     _ if self.filter == Filter::Unplayed => "You've played everything here.",
                     _ if matches!(self.filter, Filter::Group(_)) => "This collection is empty. Press Change to put games in it.",
                     _ => "No games found. Install one from a store, or press Add game to pick one yourself.",
@@ -2989,7 +3016,7 @@ impl App {
                         why.push("Your processor is the limit here, so lower graphics settings won't help much.".into());
                     }
                     if !e.cpu_known {
-                        why.push("GameDock has no tests of your processor, so it could be lower.".into());
+                        why.push("OneLobby has no tests of your processor, so it could be lower.".into());
                     }
                     why.push("Real FPS changes with game updates, drivers, mods and where you are in the game.".into());
                     ui.add(Label::new(RichText::new(why.join(" ")).color(dim_color()).font(body(13.0))).wrap());
@@ -3001,7 +3028,7 @@ impl App {
                     }
                 }
                 None => {
-                    let text = if fps::source(&g.name).is_none() { "GameDock doesn't have FPS tests for this game yet, so there's no estimate. The tips below still help." } else { "GameDock doesn't have tests of your graphics card yet, so there's no estimate. The tips below still help." };
+                    let text = if fps::source(&g.name).is_none() { "OneLobby doesn't have FPS tests for this game yet, so there's no estimate. The tips below still help." } else { "OneLobby doesn't have tests of your graphics card yet, so there's no estimate. The tips below still help." };
                     note(ui, icon::SPEED, dim_color(), text);
                 }
             }
@@ -3032,7 +3059,7 @@ impl App {
         self.off_note(ui, "presets");
         self.best_settings(ui, g);
         if blocked {
-            return note(ui, icon::SHIELD, accent_color(), "This is an online game that checks its files, so GameDock doesn't touch its settings. Change them inside the game.");
+            return note(ui, icon::SHIELD, accent_color(), "This is an online game that checks its files, so OneLobby doesn't touch its settings. Change them inside the game.");
         }
         ui.label(RichText::new("Set it for me").font(title(20.0)));
         let undo = graphics::can_undo(&self.data, &g.id);
@@ -3067,7 +3094,7 @@ impl App {
                 acts.push(Act::Preset(g.id.clone(), None));
             }
         } else {
-            ui.label(RichText::new("GameDock keeps a copy of your settings first, so you can always go back.").color(dim_color()).font(body(13.0)));
+            ui.label(RichText::new("OneLobby keeps a copy of your settings first, so you can always go back.").color(dim_color()).font(body(13.0)));
         }
     }
 
@@ -3075,7 +3102,7 @@ impl App {
         if mods.is_empty() {
             ui.add_space(30.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("No mods installed from GameDock yet.").color(dim_color()).font(body(15.0)));
+                ui.label(RichText::new("No mods installed from OneLobby yet.").color(dim_color()).font(body(15.0)));
                 ui.label(RichText::new("Download one, then drop the file on this window.").color(dim_color()));
             });
         }
@@ -3158,7 +3185,7 @@ impl App {
         // A game Nexus doesn't know needs one plain sentence, not an empty search form.
         if how == Search::NexusByName && !b.loading && b.error.is_none() && b.page.total == 0 && b.words.trim().is_empty() {
             ui.add_space(30.0);
-            ui.vertical_centered(|ui| ui.label(RichText::new(if profile.links.is_empty() { "The sites GameDock knows have no mods for this game." } else { "Nexus Mods doesn't have this game. Try the sites above." }).color(dim_color()).font(body(15.0))));
+            ui.vertical_centered(|ui| ui.label(RichText::new(if profile.links.is_empty() { "The sites OneLobby knows have no mods for this game." } else { "Nexus Mods doesn't have this game. Try the sites above." }).color(dim_color()).font(body(15.0))));
             return;
         }
         ui.add_space(6.0);
@@ -3412,19 +3439,19 @@ impl App {
         ui.horizontal(|ui| {
             let can = g.as_ref().is_some_and(|g| catalog::profile(g).target.is_some());
             let (glyph, color, text): (_, _, String) = match (self.downloading.is_empty(), site) {
-                (false, _) => (icon::DOWNLOAD, accent_color(), "GameDock checks it when it's done. Stay on this page until then.".into()),
+                (false, _) => (icon::DOWNLOAD, accent_color(), "OneLobby checks it when it's done. Stay on this page until then.".into()),
                 (_, "Epic Games") => (icon::GIFT, dim_color(), "Sign in with your own Epic account and press Get. The game is then yours to keep.".into()),
                 _ if reading => (icon::NEWS, dim_color(), "You're reading the news.".into()),
                 (_, "Steam Workshop") => (icon::DOWNLOAD, dim_color(), "Press Subscribe and Steam installs it. You may need to sign in, or use Open in Steam.".into()),
-                (_, "Nexus Mods") if can => (icon::DOWNLOAD, dim_color(), "Press Manual download. GameDock checks and installs it for you. Nexus asks you to sign in first.".into()),
+                (_, "Nexus Mods") if can => (icon::DOWNLOAD, dim_color(), "Press Manual download. OneLobby checks and installs it for you. Nexus asks you to sign in first.".into()),
                 _ if can && !known => {
-                    (icon::WARNING, accent_color(), "GameDock doesn't know this site, so only download what you trust. It shows you the mod before installing it.".into())
+                    (icon::WARNING, accent_color(), "OneLobby doesn't know this site, so only download what you trust. It shows you the mod before installing it.".into())
                 }
                 _ if can && catalog::site_for(&self.web_url).is_some_and(|s| s.ask_first) => {
-                    (icon::WARNING, accent_color(), "Press the mod's own download button. Big Download or Install boxes are often ads. GameDock shows you what the mod changes first.".into())
+                    (icon::WARNING, accent_color(), "Press the mod's own download button. Big Download or Install boxes are often ads. OneLobby shows you what the mod changes first.".into())
                 }
-                _ if can => (icon::DOWNLOAD, dim_color(), "Press the site's download button. GameDock checks and installs the mod for you.".into()),
-                _ if g.is_some() => (icon::SHIELD, dim_color(), "Mods for this game can't be installed from GameDock.".into()),
+                _ if can => (icon::DOWNLOAD, dim_color(), "Press the site's download button. OneLobby checks and installs the mod for you.".into()),
+                _ if g.is_some() => (icon::SHIELD, dim_color(), "Mods for this game can't be installed from OneLobby.".into()),
                 _ => (icon::SHIELD, dim_color(), "To install a mod, open this site from a game's page instead.".into()),
             };
             ui.label(RichText::new(glyph).font(icons(14.0)).color(color));
@@ -3494,7 +3521,7 @@ impl App {
             self.off_note(ui, "friends");
             ui.add_space(4.0);
             if self.friends_lost {
-                note(ui, icon::WARNING, BAD, "The friends server doesn't know this copy of GameDock any more. You can set up friends again and get a new code.");
+                note(ui, icon::WARNING, BAD, "The friends server doesn't know this copy of OneLobby any more. You can set up friends again and get a new code.");
                 if button(ui, icon::REFRESH, "Set up again", Kind::Primary).clicked() {
                     acts.push(Act::Friends(Ask::Forget));
                 }
@@ -3504,7 +3531,7 @@ impl App {
                 return self.friends_welcome(ui, acts);
             }
             if let Some(t) = &self.trouble {
-                note(ui, icon::WARNING, BAD, &format!("{t} GameDock keeps trying."));
+                note(ui, icon::WARNING, BAD, &format!("{t} OneLobby keeps trying."));
             }
             let Some(c) = self.circle.clone() else {
                 if self.trouble.is_none() {
@@ -3565,7 +3592,7 @@ impl App {
                 let mut buttons: Vec<(&str, &str, Kind, Act2)> = vec![
                     (icon::DELETE, "", Kind::Plain, |p| Act::Ask(Dialog::Sure {
                         title: format!("Remove {}?", p.name),
-                        text: "You won't see each other in GameDock any more. You can add each other again later.",
+                        text: "You won't see each other in OneLobby any more. You can add each other again later.",
                         yes: "Remove friend",
                         ask: ask_for("remove", p, format!("{} is removed.", p.name)),
                     })),
@@ -3824,7 +3851,7 @@ impl App {
             return;
         }
         let shown = match &self.dialog {
-            None | Some(Dialog::Surprise(_) | Dialog::Edit(_) | Dialog::Account | Dialog::Findable | Dialog::Groups { .. } | Dialog::Group { .. } | Dialog::Shot { .. } | Dialog::Client(_)) => return,
+            None | Some(Dialog::Surprise(_) | Dialog::Edit(_) | Dialog::Account | Dialog::Findable | Dialog::Groups { .. } | Dialog::Group { .. } | Dialog::Shot { .. } | Dialog::Client(_) | Dialog::ManageClient(_) | Dialog::DropClient(_) | Dialog::Arrived(..)) => return,
             Some(Dialog::DropItem { id, name }) => modal("drop-item").show(ctx, |ui| {
                 ui.set_width(420.0);
                 ui.label(RichText::new(format!("Take {name} off this PC?")).font(title(21.0)));
@@ -3843,7 +3870,7 @@ impl App {
                 ui.set_width(480.0);
                 let notes = patch_notes();
                 let Some((version, lines)) = notes.first() else { return };
-                ui.label(RichText::new(format!("What's new in GameDock {version}")).font(title(21.0)));
+                ui.label(RichText::new(format!("What's new in OneLobby {version}")).font(title(21.0)));
                 ui.add_space(4.0);
                 note_lines(ui, lines);
                 ui.add_space(10.0);
@@ -3864,7 +3891,7 @@ impl App {
                     ui.add(Label::new(&p.about).wrap());
                 }
                 ui.add_space(4.0);
-                let able: &[&str] = if p.has_script() { &["See your games and play time", "Show its own page and messages", "Start a game when you press its button"] } else { &["Change GameDock's colours"] };
+                let able: &[&str] = if p.has_script() { &["See your games and play time", "Show its own page and messages", "Start a game when you press its button"] } else { &["Change OneLobby's colours"] };
                 for (glyph, color, lines) in [(icon::DONE, GOOD, able), (icon::SHIELD, dim_color(), &["Can't reach your files, the internet or other programs"][..])] {
                     for l in lines {
                         ui.horizontal(|ui| {
@@ -3904,7 +3931,7 @@ impl App {
             Some(Dialog::DropAccount) => modal("drop-account").show(ctx, |ui| {
                 ui.set_width(440.0);
                 ui.label(RichText::new("Delete your account?").font(title(21.0)));
-                ui.add(Label::new("GameDock's server deletes your synced settings, your friend code and your whole friends list, for every PC. This can't be undone. Your games, mods and what's set on this PC stay.").wrap());
+                ui.add(Label::new("OneLobby's server deletes your synced settings, your friend code and your whole friends list, for every PC. This can't be undone. Your games, mods and what's set on this PC stay.").wrap());
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if button(ui, icon::DELETE, "Delete account", Kind::Danger).clicked() {
@@ -3946,8 +3973,8 @@ impl App {
             Some(Dialog::Update) => modal("update").show(ctx, |ui| {
                 let Some(u) = &self.update else { return };
                 ui.set_width(460.0);
-                ui.label(RichText::new(format!("Update GameDock to {}?", u.version)).font(title(21.0)));
-                ui.add(Label::new("GameDock downloads the new version, then closes and reopens by itself. Your games, mods and settings stay as they are.").wrap());
+                ui.label(RichText::new(format!("Update OneLobby to {}?", u.version)).font(title(21.0)));
+                ui.add(Label::new("OneLobby downloads the new version, then closes and reopens by itself. Your games, mods and settings stay as they are.").wrap());
                 if !u.notes.is_empty() {
                     ui.add_space(4.0);
                     ui.label(RichText::new("What's new").font(bold(14.0)));
@@ -3991,7 +4018,7 @@ impl App {
                 };
                 match &plan.origin {
                     Origin::Trusted(site) => line(ui, icon::DONE, GOOD, format!("Downloaded from {site}")),
-                    Origin::Untrusted(host) => line(ui, icon::WARNING, BAD, format!("Downloaded from {}, which GameDock doesn't know. Only install it if you trust that site.", clip_text(host, 60))),
+                    Origin::Untrusted(host) => line(ui, icon::WARNING, BAD, format!("Downloaded from {}, which OneLobby doesn't know. Only install it if you trust that site.", clip_text(host, 60))),
                     Origin::Unknown => line(ui, icon::WARNING, BAD, "Windows has no record of where this file came from. Only install it if you trust it.".into()),
                 }
                 match &plan.scan {
@@ -4114,7 +4141,7 @@ impl eframe::App for App {
         self.receive(&ctx);
         let mut acts = Vec::new();
         self.keys_and_drops(&ctx, &mut acts);
-        // People leave GameDock open for days. Developer builds come more often, so GameDock Dev looks more often.
+        // People leave OneLobby open for days. Developer builds come more often, so OneLobby Dev looks more often.
         let time = ctx.input(|i| i.time);
         if time - self.looked > if cfg!(feature = "dev") { 120.0 } else { 3.0 * 3600.0 } && self.busy.is_none() {
             self.looked = time;
@@ -4184,6 +4211,9 @@ impl eframe::App for App {
         self.group_dialog(&ctx, &mut acts);
         self.shot_dialog(&ctx, &mut acts);
         self.client_dialog(&ctx, &mut acts);
+        self.manage_dialog(&ctx, &mut acts);
+        self.arrived_dialog(&ctx, &mut acts);
+        self.await_client(&ctx);
         self.toast(&ctx);
         self.place_web(&ctx, frame);
         self.pad_acts(&mut acts);
@@ -4199,7 +4229,7 @@ impl eframe::App for App {
     }
 }
 
-const SHARED: &str = "Only friends you've accepted see when GameDock is open and which game you're playing. Your name is also shown to people you send a request to, to anyone who enters your code, and to people who search for it. You can switch being found off in Settings under Privacy. Games you hide in your library are never shown. When a game you host gives GameDock a join code, your friends get it while you play, so they can join you. Nothing is sent while friends is off.";
+const SHARED: &str = "Only friends you've accepted see when OneLobby is open and which game you're playing. Your name is also shown to people you send a request to, to anyone who enters your code, and to people who search for it. You can switch being found off in Settings under Privacy. Games you hide in your library are never shown. When a game you host gives OneLobby a join code, your friends get it while you play, so they can join you. Nothing is sent while friends is off.";
 
 /// The game in this library that a friend hosts, when it says how to join with a code.
 fn join_target<'a>(games: &'a [Game], joinable: &'a [crate::registered::Entry], p: &Person) -> Option<(&'a Game, &'a crate::registered::Entry)> {
@@ -4428,6 +4458,9 @@ mod shots {
                         Some(Dialog::WhatsNew | Dialog::Groups { .. } | Dialog::Shot { .. }) => {}
                         Some(Dialog::DropItem { id, .. }) => self.act(ctx, Act::DropItem(id)),
                         Some(Dialog::Client(id)) => self.act(ctx, Act::SetUpClient(id)),
+                        Some(Dialog::DropClient(id)) => self.act(ctx, Act::RemoveClient(id)),
+                        Some(Dialog::ManageClient(_)) => {}
+                        Some(Dialog::Arrived(id, file)) => self.act(ctx, Act::TakeClient(id, file)),
                         Some(Dialog::Group { old, name, games, .. }) => {
                             self.act(ctx, Act::KeepGroup { old, name, games, stay: false });
                         }
@@ -4480,6 +4513,9 @@ mod shots {
                     "space" => self.act(ctx, Act::Show(View::Space)),
                     "shop" => self.act(ctx, Act::Show(View::Shop)),
                     "clients" => self.act(ctx, Act::Show(View::Clients)),
+                    "await" => self.fans.wait_for(crate::clients::by_id(&arg).unwrap().id, ctx.input(|i| i.time)),
+                    "manage" => self.dialog = Some(Dialog::ManageClient(crate::clients::by_id(&arg).unwrap().id)),
+                    "drop-client" => self.dialog = Some(Dialog::DropClient(crate::clients::by_id(&arg).unwrap().id)),
                     "client" => self.dialog = Some(Dialog::Client(crate::clients::by_id(&arg).unwrap().id)),
                     #[cfg(feature = "dev")]
                     "stock" => self.act(ctx, Act::Show(View::Stock)),

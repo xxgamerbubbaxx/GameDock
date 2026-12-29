@@ -1,4 +1,4 @@
-//! A GameDock account: the same friends and choices on every PC someone adds to it.
+//! An OneLobby account: the same friends and choices on every PC someone adds to it.
 //!
 //! It has no name, email or password. The first PC makes it, and others join with a code that works
 //! once. Nothing here runs without an account. Mods, saves and anything with a path stay on each PC.
@@ -19,7 +19,7 @@ pub struct Shared {
     pub no_intro: bool,
     pub show_ads: bool,
     pub no_save_backup: bool,
-    /// Settings from a newer GameDock on another PC. Kept as they are.
+    /// Settings from a newer OneLobby on another PC. Kept as they are.
     #[serde(flatten)]
     pub other: Map<String, Value>,
 }
@@ -100,7 +100,7 @@ pub fn enter(code: Option<&str>, friends_key: Option<String>) -> Result<Entry, S
         None => server.call("start", &json!({})),
     };
     let v = v.map_err(Trouble::text)?;
-    let key = v["key"].as_str().filter(|k| k.len() == 64).ok_or("GameDock's server sent an answer I couldn't read. Try again.")?;
+    let key = v["key"].as_str().filter(|k| k.len() == 64).ok_or("OneLobby's server sent an answer I couldn't read. Try again.")?;
     Ok(Entry { key: key.into(), friends: v["friends"] == true, recovery: v["recovery"].as_str().map(str::to_string) })
 }
 
@@ -109,7 +109,7 @@ pub fn code(key: &str, what: &'static str) -> Result<(String, Option<f64>), Trou
     let v = Client::new(Some(key.to_string())).call(what, &json!({}))?;
     match v["code"].as_str() {
         Some(c) => Ok((c.to_string(), v["seconds"].as_f64())),
-        None => Err(Trouble::Said("GameDock's server sent an answer I couldn't read. Try again.".into())),
+        None => Err(Trouble::Said("OneLobby's server sent an answer I couldn't read. Try again.".into())),
     }
 }
 
@@ -135,7 +135,7 @@ pub fn sync(key: &str, base: &Shared, mine: &Shared) -> Result<(Shared, bool), T
         }
         now = sent;
     }
-    Err(Trouble::Said("Another PC keeps changing your settings. GameDock tries again later.".into()))
+    Err(Trouble::Said("Another PC keeps changing your settings. OneLobby tries again later.".into()))
 }
 
 /// "signout" for this PC, "others" for all the others, "forget" to delete the account.

@@ -26,7 +26,7 @@ pub struct Pad {
     /// -100 to 100: how hard the right stick is pushed up or down.
     pub scroll: Arc<AtomicI32>,
     pub connected: Arc<AtomicBool>,
-    /// Only while GameDock is in front, so a game's buttons don't click things here.
+    /// Only while OneLobby is in front, so a game's buttons don't click things here.
     pub awake: Arc<AtomicBool>,
 }
 
@@ -110,7 +110,7 @@ fn read(slot: u32) -> Option<XINPUT_GAMEPAD> {
     }
 }
 
-/// What the first controller holds right now, for playing a game inside GameDock.
+/// What the first controller holds right now, for playing a game inside OneLobby.
 pub fn held() -> Option<crate::maker::Moves> {
     let p = (0..4).find_map(read)?;
     let on = |f: u16| p.wButtons & f != 0;
@@ -134,7 +134,7 @@ fn watch(send: Sender<Press>, scroll: Arc<AtomicI32>, connected: Arc<AtomicBool>
     loop {
         if !awake.load(Ordering::Relaxed) {
             scroll.store(0, Ordering::Relaxed);
-            // Whatever is held when GameDock comes back in front doesn't count.
+            // Whatever is held when OneLobby comes back in front doesn't count.
             held.buttons = u16::MAX;
             std::thread::sleep(Duration::from_millis(250));
             continue;

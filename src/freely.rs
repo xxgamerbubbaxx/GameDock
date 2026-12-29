@@ -1,4 +1,4 @@
-//! Mods that need no login anywhere: found, shown and fetched by GameDock itself.
+//! Mods that need no login anywhere: found, shown and fetched by OneLobby itself.
 //!
 //! Each game has its own places: the Steam Workshop, the official ModHub, GTA5-Mods, Thunderstore,
 //! GameBanana, and a short list of well-known mods on their makers' own GitHub pages.
@@ -68,7 +68,7 @@ fn picks(key: &str, words: &str) -> Vec<Mod> {
     PICKS.iter().filter(|p| fits(p) && normalize(p.name).contains(&want)).map(card).collect()
 }
 
-/// Pages of the mods listed above may open inside GameDock, for reading.
+/// Pages of the mods listed above may open inside OneLobby, for reading.
 pub fn knows(url: &str) -> bool {
     PICKS.iter().any(|p| url.strip_prefix("https://github.com/").and_then(|u| u.strip_prefix(p.repo)).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#'])))
 }
@@ -264,7 +264,7 @@ fn gta_page(html: &str) -> Page {
 
 type Places = (Option<String>, Option<u64>);
 
-/// Which of the two know this game. Asked once per game while GameDock runs.
+/// Which of the two know this game. Asked once per game while OneLobby runs.
 fn places(net: &ureq::Agent, game: &str) -> Places {
     static KNOWN: Mutex<Option<HashMap<String, Places>>> = Mutex::new(None);
     let key = normalize(game);
@@ -386,7 +386,7 @@ pub struct File {
 }
 
 pub fn file_for(net: &ureq::Agent, grab: &Grab) -> Result<File, String> {
-    let gone = || "That mod has no file GameDock can install. Open its page instead.".to_string();
+    let gone = || "That mod has no file OneLobby can install. Open its page instead.".to_string();
     match grab {
         Grab::GitHub { repo, starts } => github_file(&json(net, &format!("https://api.github.com/repos/{repo}/releases/latest"), "GitHub")?, repo, starts).ok_or_else(gone),
         Grab::ModHub { id, title } => {

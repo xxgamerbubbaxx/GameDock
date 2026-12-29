@@ -337,13 +337,13 @@ pub fn tips(game: &str, gpu_memory: u64) -> (bool, Vec<String>) {
             "Shadow Quality, Volumetric Quality and Screen Space Reflections: Low. It also makes other players easier to see.",
             "Weather and water effects: Low.",
             "NVIDIA Reflex: On, or On + Boost, for a quicker response.",
-            "Change these inside the game. GameDock doesn't touch its files, because that can get you banned.",
+            "Change these inside the game. OneLobby doesn't touch its files, because that can get you banned.",
         ]
     } else if key.starts_with("thecrew") {
         vec![
             "Preset: High at 1080p. Ubisoft names the RTX 2060 for 60 FPS there.",
             "Volumetric effects and Shadows: Medium if you drop under 60 FPS.",
-            "Change these inside the game. It checks its own files, so GameDock doesn't touch them.",
+            "Change these inside the game. It checks its own files, so OneLobby doesn't touch them.",
         ]
     } else {
         let general = [

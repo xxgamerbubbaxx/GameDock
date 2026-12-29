@@ -158,7 +158,7 @@ fn rss(text: &str) -> Vec<Item> {
             inner.strip_prefix("<![CDATA[").and_then(|s| s.strip_suffix("]]>")).unwrap_or(inner).trim()
         };
         let url = decode(field("link"));
-        // Only links that GameDock would open anyway.
+        // Only links that OneLobby would open anyway.
         let Some(site) = page_name(&url) else { continue };
         let title = plain(field("title"));
         if !title.is_empty() {

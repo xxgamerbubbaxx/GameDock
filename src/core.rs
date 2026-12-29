@@ -31,7 +31,10 @@ pub struct Game {
 }
 
 /// What this copy calls itself. The developer's copy can sit beside the public one.
-pub const APP: &str = if cfg!(feature = "dev") { "GameDock Dev" } else { "GameDock" };
+pub const APP: &str = if cfg!(feature = "dev") { "OneLobby Dev" } else { "OneLobby" };
+/// Its name until 0.12.0. Folders, files and addresses still use it, so that copies from before
+/// the new name keep their settings and can still update.
+pub const OLD_NAME: &str = if cfg!(feature = "dev") { "GameDock Dev" } else { "GameDock" };
 
 /// Builds made with the GNU tools need this file beside them. Published ones have it inside, and
 /// the release check refuses a program that so much as names it.
@@ -87,7 +90,7 @@ pub struct State {
     pub save_dirs: HashMap<String, PathBuf>,
     /// Play time as the stores last reported it, to notice what was added since.
     pub totals: HashMap<String, u64>,
-    /// Minutes played per year and game, counted by GameDock itself.
+    /// Minutes played per year and game, counted by OneLobby itself.
     pub diary: BTreeMap<u16, HashMap<String, u64>>,
     pub counting_since: u64,
     pub no_intro: bool,
@@ -97,9 +100,13 @@ pub struct State {
     pub groups: Vec<Group>,
     /// More folders with screenshots.
     pub shot_dirs: Vec<PathBuf>,
-    /// What came from GameDock's own store, by its id there.
+    /// What came from OneLobby's own store, by its id there.
     pub shop: HashMap<String, crate::shop::Got>,
-    /// Set once this PC is part of a GameDock account. Then `friends_key` is that account's key too.
+    /// Fan-made clients that OneLobby put on this PC, by id.
+    pub clients: HashMap<String, crate::clients::Got>,
+    /// Where other clients are, for ones people pointed to or downloaded themselves.
+    pub client_picks: HashMap<String, PathBuf>,
+    /// Set once this PC is part of an OneLobby account. Then `friends_key` is that account's key too.
     pub account: Option<crate::account::Account>,
 }
 
@@ -147,7 +154,7 @@ pub struct InstalledMod {
     /// Which Modrinth project this is, so it isn't installed twice.
     #[serde(default)]
     pub project: String,
-    /// Switched off: its files wait in GameDock's own folder.
+    /// Switched off: its files wait in OneLobby's own folder.
     #[serde(default)]
     pub off: bool,
     /// The mod's page, such as "nexus:107", with the version and upload time from the file's name.

@@ -126,7 +126,7 @@ pub fn list(data: &Path) -> Vec<Plugin> {
 
 /// Reads a plugin from a .zip without unpacking anything but the two files a plugin is made of.
 pub fn open_zip(file: &Path) -> Result<Plugin, String> {
-    let bad = "That file isn't a GameDock plugin. A plugin is a .zip with a plugin.json inside.";
+    let bad = "That file isn't an OneLobby plugin. A plugin is a .zip with a plugin.json inside.";
     let mut zip = zip::ZipArchive::new(fs::File::open(file).map_err(|e| format!("Couldn't open that file: {e}"))?).map_err(|_| bad)?;
     let names: Vec<String> = (0..zip.len().min(2000)).filter_map(|i| zip.by_index(i).ok()?.enclosed_name().map(|n| n.to_string_lossy().replace('\\', "/"))).collect();
     // The files may sit in one folder inside the .zip.
@@ -373,7 +373,7 @@ impl Running {
             let _ = fs::write(&self.memory, text);
         }
         answer.map(Some).map_err(|e| match *e {
-            EvalAltResult::ErrorTerminated(..) | EvalAltResult::ErrorTooManyOperations(..) => "It took too long, so GameDock stopped it.".into(),
+            EvalAltResult::ErrorTerminated(..) | EvalAltResult::ErrorTooManyOperations(..) => "It took too long, so OneLobby stopped it.".into(),
             other => other.to_string(),
         })
     }

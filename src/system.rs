@@ -33,7 +33,7 @@ pub struct Load {
     pub cpu: f32,
     pub memory_used: u64,
     pub memory_total: u64,
-    /// GameDock's own share.
+    /// OneLobby's own share.
     pub my_cpu: f32,
     pub my_memory: u64,
     pub drives: Vec<Drive>,
@@ -93,7 +93,7 @@ fn ticks(t: &FILETIME) -> u64 {
     ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64
 }
 
-/// (idle, everything, GameDock) processor time so far.
+/// (idle, everything, OneLobby) processor time so far.
 fn times() -> (u64, u64, u64) {
     unsafe {
         let mut t: [FILETIME; 7] = std::mem::zeroed();

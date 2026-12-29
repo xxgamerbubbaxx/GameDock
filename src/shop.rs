@@ -1,8 +1,8 @@
-//! GameDock's own store: games its maker adds, for everyone to download.
+//! OneLobby's own store: games its maker adds, for everyone to download.
 //!
 //! The list is a small file on GitHub, beside the one for switched-off features. The games
 //! themselves are files of one release called "games". Games that cost money are sold on another
-//! site, so GameDock never sees a payment.
+//! site, so OneLobby never sees a payment.
 
 use crate::installer;
 use crate::progress::Progress;
@@ -32,7 +32,7 @@ pub struct Item {
     pub size: u64,
     pub sha256: String,
     pub program: String,
-    /// Second: a game made in GameDock, as the code people share.
+    /// Second: a game made in OneLobby, as the code people share.
     pub code: String,
     /// Third: sold on another site, with the price as text.
     pub buy: String,
@@ -43,7 +43,7 @@ pub struct Item {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Got {
-    /// Which version it is: the file's fingerprint, or empty for a game made in GameDock.
+    /// Which version it is: the file's fingerprint, or empty for a game made in OneLobby.
     pub sha256: String,
     pub program: PathBuf,
 }
@@ -111,7 +111,7 @@ fn folder(data: &Path) -> PathBuf {
     data.join("games")
 }
 
-/// Downloads a game, checks it and puts it in GameDock's own folder. Returns the program to start.
+/// Downloads a game, checks it and puts it in OneLobby's own folder. Returns the program to start.
 /// A newer version goes over the old one, so saves the game keeps beside itself stay.
 pub fn install(data: &Path, item: &Item, progress: &Progress) -> Result<PathBuf, String> {
     if !item.sound() || item.file.is_empty() {
@@ -178,6 +178,16 @@ pub fn save(from: &mut impl Read, to: &Path, total: u64, progress: &Progress) ->
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+pub fn hash_file(file: &Path) -> std::io::Result<String> {
+    let (mut f, mut hash, mut part) = (File::open(file)?, Sha256::new(), vec![0; 256 * 1024]);
+    loop {
+        match f.read(&mut part)? {
+            0 => return Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect()),
+            n => hash.update(&part[..n]),
+        }
+    }
+}
+
 /// Deletes a game that came from the store. Only ever its own folder.
 pub fn remove(data: &Path, id: &str) -> Result<(), String> {
     if !plain(id) || id.contains('.') {
@@ -201,16 +211,6 @@ pub use maker::*;
 #[cfg(feature = "dev")]
 mod maker {
     use super::*;
-
-    pub fn hash_file(file: &Path) -> std::io::Result<String> {
-        let (mut f, mut hash, mut part) = (File::open(file)?, Sha256::new(), vec![0; 256 * 1024]);
-        loop {
-            match f.read(&mut part)? {
-                0 => return Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect()),
-                n => hash.update(&part[..n]),
-            }
-        }
-    }
 
     /// Packs a game's folder into one file.
     pub fn pack(dir: &Path, to: &Path) -> Result<(), String> {

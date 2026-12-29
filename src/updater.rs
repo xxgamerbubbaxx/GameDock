@@ -1,4 +1,4 @@
-//! Updates GameDock from its own GitHub releases.
+//! Updates OneLobby from its own GitHub releases.
 //!
 //! The new program is downloaded, checked against the fingerprint GitHub publishes, and only
 //! then swapped in. If any step fails, the version that is running stays in place.
@@ -32,9 +32,9 @@ pub struct Update {
 #[derive(Clone, Debug, PartialEq)]
 enum From {
     Web(String),
-    /// A build that waits on this PC, for the person who makes GameDock.
+    /// A build that waits on this PC, for the person who makes OneLobby.
     Dev(PathBuf),
-    /// A build GitHub made for everyone who works on GameDock.
+    /// A build GitHub made for everyone who works on OneLobby.
     DevWeb,
 }
 
@@ -141,7 +141,7 @@ pub fn numbers(version: &str) -> Option<[u64; 3]> {
 
 /// Downloads and swaps in the new version. Returns the program to start.
 pub fn install(update: &Update, progress: &crate::progress::Progress) -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("Couldn't find GameDock's own file: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| format!("Couldn't find OneLobby's own file: {e}"))?;
     let url = match &update.from {
         From::Web(url) => url.as_str(),
         From::DevWeb => DEV_PROGRAM,
@@ -151,7 +151,7 @@ pub fn install(update: &Update, progress: &crate::progress::Progress) -> Result<
                 return Err("The developer build isn't complete. Nothing was changed.".into());
             }
             if let Some(name) = crate::core::HELPER && folder.join(name).is_file() && !exe.with_file_name(name).exists() {
-                fs::copy(folder.join(name), exe.with_file_name(name)).map_err(|e| format!("Couldn't put a needed file beside GameDock: {e}"))?;
+                fs::copy(folder.join(name), exe.with_file_name(name)).map_err(|e| format!("Couldn't put a needed file beside OneLobby: {e}"))?;
             }
             swap(&exe, &program)?;
             return Ok(exe);
@@ -181,7 +181,7 @@ fn unpack(zip: &[u8], sha256: &str) -> Result<Vec<u8>, String> {
     if hash_of(zip) != sha256 {
         return Err("The update was damaged on the way, so I didn't install it. Try again.".into());
     }
-    let bad = "The update doesn't contain a working GameDock, so I didn't install it.";
+    let bad = "The update doesn't contain a working OneLobby, so I didn't install it.";
     let mut archive = zip::ZipArchive::new(Cursor::new(zip)).map_err(|_| bad)?;
     let mut program = Vec::new();
     archive.by_name(PROGRAM).map_err(|_| bad)?.take(LIMIT).read_to_end(&mut program).map_err(|_| bad)?;
@@ -201,7 +201,7 @@ fn beside(exe: &Path, ending: &str) -> PathBuf {
 fn swap(exe: &Path, program: &[u8]) -> Result<(), String> {
     let (new, old) = (beside(exe, ".new"), beside(exe, ".old"));
     let folder = exe.parent().unwrap_or(exe).display().to_string();
-    let denied = |e| format!("Couldn't write to {folder}, so nothing was changed. Move GameDock to a folder like Documents and try again. ({e})");
+    let denied = |e| format!("Couldn't write to {folder}, so nothing was changed. Move OneLobby to a folder like Documents and try again. ({e})");
     fs::write(&new, program).map_err(|e| {
         let _ = fs::remove_file(&new);
         denied(e)
